@@ -1,0 +1,42 @@
+name: Build NightCam
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Build for iPhone
+        run: |
+          xcodebuild -version
+          xcodebuild -project NightCam.xcodeproj -scheme NightCam \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/NightCamBuild" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+      - name: Package unsigned IPA
+        run: |
+          app="$RUNNER_TEMP/NightCamBuild/Build/Products/Release-iphoneos/NightCam.app"
+          test -x "$app/NightCam"
+          mkdir -p Payload
+          cp -R "$app" Payload/
+          zip -qry NightCam.ipa Payload
+          unzip -tq NightCam.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NightCam
+          path: NightCam.ipa
+          if-no-files-found: error
+

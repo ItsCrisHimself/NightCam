@@ -1,0 +1,77 @@
+import SwiftUI
+
+enum CameraMode: String, CaseIterable, Identifiable {
+    case photo = "Photo"
+    case video = "Video"
+
+    var id: Self { self }
+}
+
+enum CameraLens: CGFloat, CaseIterable, Identifiable {
+    case ultraWide = 0.5
+    case wide = 1
+    case telephoto = 3
+
+    var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .ultraWide: return "0.5×"
+        case .wide: return "1×"
+        case .telephoto: return "3×"
+        }
+    }
+}
+
+enum CameraActivity: Equatable {
+    case configuring, ready, unavailable, takingPhoto, startingVideo, recording, saving
+
+    var canConfigure: Bool { self == .ready || self == .unavailable }
+}
+
+struct CameraInfo {
+    var front = false
+    var lenses = [CameraLens]()
+    var zoom: CGFloat = 1
+}
+
+enum CameraEvent {
+    case activity(CameraActivity)
+    case camera(CameraInfo)
+    case frameSize(CGSize)
+    case notice(String, isError: Bool)
+}
+
+enum CameraFailure: LocalizedError {
+    case cameraUnavailable, cameraPermission, microphonePermission, microphoneUnavailable
+    case photoPermission, photoProcessing, videoSetup, videoWriting, emptyVideo, saveFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .cameraUnavailable: return "The camera is unavailable. Reopen NightCam to try again."
+        case .cameraPermission: return "Allow camera access for NightCam in Settings."
+        case .microphonePermission: return "Allow microphone access for NightCam in Settings to record video."
+        case .microphoneUnavailable: return "NightCam couldn't start the microphone."
+        case .photoPermission: return "Allow NightCam to add to Photos in Settings."
+        case .photoProcessing: return "NightCam couldn't process the photo."
+        case .videoSetup: return "NightCam couldn't start the video encoder."
+        case .videoWriting: return "NightCam couldn't finish the recording."
+        case .emptyVideo: return "No video with sound was captured. Try recording for longer."
+        case .saveFailed: return "NightCam couldn't save to Photos."
+        }
+    }
+}
+
+extension CGRect {
+    static func cameraFill(imageSize: CGSize, viewSize: CGSize) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0 else {
+            return CGRect(origin: .zero, size: viewSize)
+        }
+        let scale = max(viewSize.width / imageSize.width, viewSize.height / imageSize.height)
+        let width = imageSize.width * scale
+        let height = imageSize.height * scale
+        return CGRect(x: (viewSize.width - width) / 2, y: (viewSize.height - height) / 2,
+                      width: width, height: height)
+    }
+}
+

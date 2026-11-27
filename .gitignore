@@ -1,0 +1,8 @@
+.DS_Store
+DerivedData/
+NightCam.xcodeproj/
+NightCam/Info.plist
+Payload/
+*.ipa
+*.xcuserstate
+
