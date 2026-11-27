@@ -76,6 +76,15 @@ struct CameraView: View {
             VStack(spacing: 6) {
                 header
                 if !viewOnly || camera.notice?.isError == true { viewfinderStatus }
+                if let alignmentHint = alignmentHint {
+                    Text(alignmentHint)
+                        .font(.footnote.weight(.semibold))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(.black.opacity(0.72), in: Capsule())
+                        .padding(.horizontal, 16)
+                }
                 Spacer(minLength: 0)
                 if !viewOnly { controls }
             }
@@ -147,8 +156,7 @@ struct CameraView: View {
                         .position(point)
                         .allowsHitTesting(false)
                 }
-                if !viewOnly, canEditEffects, camera.mode != .longExposure, camera.reshape.mode == .manual,
-                   camera.reshape.strength > 0 || showAdjustments && showReshapeOptions {
+                if showsManualGuide {
                     manualGuide(in: geometry.size)
                 }
             }
@@ -163,6 +171,24 @@ struct CameraView: View {
         .clipped()
     }
 
+    private var showsManualGuide: Bool {
+        !viewOnly && canEditEffects && camera.mode != .longExposure && camera.reshape.mode == .manual
+            && (camera.reshape.strength > 0 || showAdjustments && showReshapeOptions)
+    }
+
+    private var alignmentHint: String? {
+        if showsManualGuide {
+            return camera.reshape.manual.profile == .auto
+                ? "Line up both sides of your waist with the yellow marks"
+                : "Center your waist and line up your belly edge with the yellow mark"
+        }
+        if !viewOnly, canEditEffects, camera.mode != .longExposure, camera.reshape.isTracking,
+           camera.torsoTracking == .searching {
+            return "Keep your shoulders and hips in the preview"
+        }
+        return nil
+    }
+
     private func manualGuide(in viewSize: CGSize) -> some View {
         let frame = framing.imageFrame(imageSize: camera.frameSize, viewSize: viewSize)
         let guide = camera.reshape.manual.guide(in: frame)
@@ -172,12 +198,13 @@ struct CameraView: View {
                 .strokeBorder(.black.opacity(0.48), lineWidth: 3)
                 .overlay {
                     RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(accent.opacity(0.9), style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
+                        .strokeBorder(accent.opacity(0.55), style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
                 }
                 .frame(width: guide.width, height: guide.height)
                 .position(center)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
+            waistAlignment(in: guide)
             Image(systemName: "plus.viewfinder")
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(accent)
@@ -198,6 +225,32 @@ struct CameraView: View {
                 .position(center)
         }
         .onDisappear { manualDragCenter = nil }
+    }
+
+    private func waistAlignment(in guide: CGRect) -> some View {
+        let radius = ManualTorsoTarget.waistRadius(in: guide)
+        let left = guide.midX - radius
+        let right = guide.midX + radius
+        let waist = guide.midY
+        let profile = camera.reshape.manual.profile
+        return ZStack {
+            Path { path in
+                path.move(to: CGPoint(x: left, y: waist))
+                path.addLine(to: CGPoint(x: right, y: waist))
+            }
+            .stroke(.white.opacity(0.68), style: StrokeStyle(lineWidth: 1, dash: [3, 5]))
+            waistMark(active: profile != .bellyRight).position(x: left, y: waist)
+            waistMark(active: profile != .bellyLeft).position(x: right, y: waist)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func waistMark(active: Bool) -> some View {
+        Capsule()
+            .fill(active ? accent : .white.opacity(0.48))
+            .frame(width: 3, height: active ? 26 : 16)
+            .background(.black.opacity(0.62), in: Capsule().inset(by: -2))
     }
 
     @ViewBuilder private var viewfinderStatus: some View {

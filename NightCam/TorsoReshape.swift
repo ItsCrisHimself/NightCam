@@ -20,11 +20,12 @@ enum TorsoWarp {
         let guide = settings.manual.guide(in: CGRect(origin: .zero, size: extent.size))
         let target = CIVector(x: extent.minX + guide.midX, y: extent.maxY - guide.midY,
                               z: guide.width / 2, w: guide.height / 2)
-        let strengthAndSide = CIVector(x: CGFloat(amount), y: CGFloat(settings.manual.profile.direction))
+        let reshape = CIVector(x: CGFloat(amount), y: CGFloat(settings.manual.profile.direction),
+                               z: ManualTorsoTarget.guideToWaistRatio)
         let padding = ceil(guide.width / 2 * CGFloat(amount)) + 2
         return manualKernel?.apply(extent: extent, roiCallback: { _, rect in
             rect.insetBy(dx: -padding, dy: -1).intersection(extent)
-        }, image: image, arguments: [target, strengthAndSide])
+        }, image: image, arguments: [target, reshape])
     }
 
     static func apply(to image: CIImage, pose: TorsoPose, outline: TorsoOutline,

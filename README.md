@@ -10,7 +10,7 @@ Open **Adjust** and choose **Anime**, **Anime Negative**, **Neon Ink**, **Soft P
 
 ## Waist & Belly
 
-In Photo or Video, tap **Adjust**, raise **Waist & Belly**, and drag the target onto your waist. **Manual** holds the area in place. Open the sliders icon to adjust **Width** and **Height**. Choose **Front** for an even effect or **Belly left** or **Belly right** for a side view based on the preview. Anything inside the manual area can move, including a hand or the background. The guide is visible only in the viewfinder.
+In Photo or Video, tap **Adjust**, raise **Waist & Belly**, and drag the target onto your waist. **Manual** holds the area in place. In **Front**, align the sides of your waist with both yellow marks. In **Belly left** or **Belly right**, center your waist on the cross and line up your belly edge with the yellow mark. Use the sliders icon to adjust **Width** and **Height**. Anything inside the manual area can move, including a hand or the background. The guide appears in the viewfinder.
 
 Choose **Auto** in the same menu to follow a torso with on-device Apple Vision. Frame your shoulders and hips for Auto. Both modes apply to the live preview and saved media. Set strength to **Off** to turn the effect off.
 

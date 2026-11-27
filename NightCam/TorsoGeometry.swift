@@ -38,11 +38,14 @@ struct TorsoReshapeSettings {
 struct ManualTorsoTarget {
     static let widthRange = 0.16...0.76
     static let heightRange = 0.07...0.50
+    static let guideToWaistRatio: CGFloat = 1.30
 
     var center = CGPoint(x: 0.5, y: 0.57)
     var width = 0.44
     var height = 0.23
     var profile = TorsoProfile.auto
+
+    static func waistRadius(in guide: CGRect) -> CGFloat { guide.width / (2 * guideToWaistRatio) }
 
     // UI coordinates start at the top-left; sizes are fractions of the camera frame.
     func guide(in frame: CGRect) -> CGRect {

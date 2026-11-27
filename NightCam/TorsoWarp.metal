@@ -9,7 +9,7 @@ static float sampleShift(float distance, float radius, float anchor, float shift
     return shift * weight;
 }
 
-[[stitchable]] float2 reshapeFixedTorso(float4 target, float2 strengthAndSide,
+[[stitchable]] float2 reshapeFixedTorso(float4 target, float3 reshape,
                                         coreimage::destination destination) {
     const float2 point = destination.coord();
     const float2 offset = point - target.xy;
@@ -17,11 +17,11 @@ static float sampleShift(float distance, float radius, float anchor, float shift
     const float distance = abs(offset.x);
     if (height >= 1.0f || distance >= target.z) { return point; }
 
-    const float radius = target.z / 1.30f;
+    const float radius = target.z / reshape.z;
     const float direction = offset.x < 0.0f ? -1.0f : 1.0f;
-    const float sideWeight = 1.0f - max(0.0f, -direction * strengthAndSide.y) * 0.96f;
+    const float sideWeight = 1.0f - max(0.0f, -direction * reshape.y) * 0.96f;
     const float taper = 1.0f - smoothstep(0.16f, 1.0f, height);
-    const float shift = radius * strengthAndSide.x * sideWeight * taper;
+    const float shift = radius * reshape.x * sideWeight * taper;
     return point + float2(direction * sampleShift(distance, radius, target.z, shift), 0.0f);
 }
 
