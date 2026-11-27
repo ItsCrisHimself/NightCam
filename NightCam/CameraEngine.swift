@@ -20,12 +20,14 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     // The capture queue owns the session, its delegates, and all capture state.
     private var observerTokens = [NSObjectProtocol]()
     private var input: AVCaptureDeviceInput?
+    private var microphoneInput: AVCaptureDeviceInput?
     private var backCameras = [CameraLens: AVCaptureDevice]()
     private var mode = CameraMode.photo
     private var activity = CameraActivity.configuring {
         didSet { if activity != oldValue { emit(.activity(activity)) } }
     }
     private var foreground = true
+    private var waitingForCameraPermission = false
     private var wantsFront = false
     private var backLens = CameraLens.wide
     private var rawZoomAt1x: CGFloat = 1
@@ -35,6 +37,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var audioSettings: [String: Any]?
     private var startTicket: UUID?
     private var effects = FrameEffects()
+    private var exposureSettings = LongExposureSettings()
+    private var exposure: ExposureRun?
 
     override init() {
         super.init()
@@ -57,7 +61,15 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     func start() {
         queue.async { [self] in
-            guard foreground, input == nil, activity.canConfigure || activity == .configuring else { return }
+            guard foreground, input == nil, activity == .configuring, !waitingForCameraPermission else { return }
+            checkCameraPermission()
+        }
+    }
+
+    func retry() {
+        queue.async { [self] in
+            guard foreground, activity == .unavailable else { return }
+            activity = .configuring
             checkCameraPermission()
         }
     }
@@ -71,6 +83,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             } else {
                 if activity == .recording { stopVideo() }
                 if activity == .startingVideo { cancelVideoStart() }
+                if activity.isExposing { endExposure(save: false) }
                 if session.isRunning { session.stopRunning() }
                 frames.store(nil)
                 if activity == .ready { activity = .unavailable }
@@ -105,7 +118,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             let previous = backLens
             backLens = lens
             if input?.device.isVirtualDevice == true || previous == lens {
-                applyZoom(lens.rawValue)
+                applyLens(lens)
             } else {
                 do { try configure() }
                 catch {
@@ -127,9 +140,20 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         queue.async { [self] in self.effects = effects }
     }
 
+    func setExposureSettings(_ settings: LongExposureSettings) {
+        queue.async { [self] in
+            let changedFocus = settings.farFocus != exposureSettings.farFocus
+            exposureSettings = settings
+            if changedFocus, mode == .longExposure, activity == .ready { updateFarFocus() }
+        }
+    }
+
     func focus(at point: CGPoint) {
         queue.async { [self] in
             guard activity == .ready || activity == .recording, let device = input?.device else { return }
+            if mode == .longExposure, exposureSettings.farFocus, device.isLockingFocusWithCustomLensPositionSupported {
+                return
+            }
             let sensorPoint = CGPoint(x: point.y, y: wantsFront ? point.x : 1 - point.x)
             do {
                 try device.lockForConfiguration()
@@ -150,6 +174,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         queue.async { [self] in
             if activity == .recording { stopVideo(); return }
             if activity == .startingVideo { cancelVideoStart(); return }
+            if activity.isExposing { endExposure(save: false); return }
             guard activity == .ready, foreground, session.isRunning else { return }
             switch mode {
             case .photo:
@@ -159,6 +184,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 }
             case .video:
                 requestVideoStart()
+            case .longExposure:
+                requestExposure()
             }
         }
     }
@@ -172,14 +199,21 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             return
         }
         guard let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let image = effects.apply(to: CIImage(cvPixelBuffer: pixels))
-        if frameSize != image.extent.size {
-            frameSize = image.extent.size
+        let source = CIImage(cvPixelBuffer: pixels)
+        if frameSize != source.extent.size {
+            frameSize = source.extent.size
             emit(.frameSize(frameSize))
         }
+        let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        if let run = exposure, let adjustedTime = run.adjustedTime, timestamp.isNumeric,
+           !adjustedTime.isNumeric || timestamp >= adjustedTime {
+            stackFrame(source, run: run)
+            return
+        }
+        if mode == .longExposure, activity == .saving || exposure?.deadline != nil { return }
+        let image = effects.apply(to: source)
         frames.store(image)
 
-        let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard timestamp.isNumeric else { return }
         do {
             if activity == .startingVideo, recording == nil, let settings = audioSettings {
@@ -201,9 +235,13 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 configureOrReport()
             }
         case .notDetermined:
+            guard !waitingForCameraPermission else { return }
+            waitingForCameraPermission = true
             AVCaptureDevice.requestAccess(for: .video) { [weak self] allowed in
                 self?.queue.async { [weak self] in
-                    guard let self = self, self.foreground else { return }
+                    guard let self = self else { return }
+                    self.waitingForCameraPermission = false
+                    guard self.foreground else { return }
                     if allowed { self.configureOrReport() }
                     else { self.cameraFailed(CameraFailure.cameraPermission) }
                 }
@@ -235,8 +273,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             .telephoto: AVCaptureDevice.default(.builtInTelephotoCamera, for: .video, position: .back)
         ].compactMapValues { $0 }
 
-        let back = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back)
-            ?? backCameras[backLens] ?? backCameras[.wide]
+        // Use physical lenses for manual exposure and focus. The virtual camera chooses its own lens.
+        let triple = mode == .longExposure ? nil : AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back)
+        let back = triple ?? backCameras[backLens] ?? backCameras[.wide]
         let front = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
         guard metalDevice != nil, let device = wantsFront ? front : back else {
             throw CameraFailure.cameraUnavailable
@@ -256,7 +295,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
         session.startRunning()
         guard session.isRunning else { throw CameraFailure.cameraUnavailable }
-        applyZoom(wantsFront ? 1 : backLens.rawValue)
+        if wantsFront { applyZoom(1) }
+        else { applyLens(backLens) }
+        if mode == .longExposure, exposureSettings.farFocus { updateFarFocus() }
         activity = .ready
     }
 
@@ -266,12 +307,24 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         for existing in session.inputs { session.removeInput(existing) }
         for existing in session.outputs { session.removeOutput(existing) }
         input = nil
+        microphoneInput = nil
         let cameraInput = try AVCaptureDeviceInput(device: device)
         guard session.canAddInput(cameraInput) else { throw CameraFailure.cameraUnavailable }
         session.addInput(cameraInput)
 
-        let preferredPreset: AVCaptureSession.Preset = mode == .photo ? .photo : .hd1920x1080
-        session.sessionPreset = session.canSetSessionPreset(preferredPreset) ? preferredPreset : .high
+        let preferredPreset: AVCaptureSession.Preset
+        switch mode {
+        case .photo: preferredPreset = .photo
+        case .video: preferredPreset = .hd1920x1080
+        case .longExposure: preferredPreset = .hd4K3840x2160
+        }
+        if session.canSetSessionPreset(preferredPreset) {
+            session.sessionPreset = preferredPreset
+        } else if session.canSetSessionPreset(.high) {
+            session.sessionPreset = .high
+        } else {
+            throw CameraFailure.cameraUnavailable
+        }
         guard session.canAddOutput(videoOutput) else { throw CameraFailure.cameraUnavailable }
         session.addOutput(videoOutput)
         videoOutput.automaticallyConfiguresOutputBufferDimensions = false
@@ -300,6 +353,17 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
     }
 
+    private func applyLens(_ lens: CameraLens) {
+        if lens == .telephoto, let device = input?.device, device.isVirtualDevice,
+           let index = device.constituentDevices.firstIndex(where: { $0.deviceType == .builtInTelephotoCamera }),
+           index > 0, device.virtualDeviceSwitchOverVideoZoomFactors.indices.contains(index - 1) {
+            let switchPoint = device.virtualDeviceSwitchOverVideoZoomFactors[index - 1].doubleValue
+            applyZoom(CGFloat(switchPoint) / rawZoomAt1x)
+        } else {
+            applyZoom(lens.rawValue)
+        }
+    }
+
     private func applyZoom(_ zoom: CGFloat) {
         guard zoom.isFinite, let device = input?.device else { return }
         do {
@@ -310,7 +374,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             let maximum = max(minimum, min(device.maxAvailableVideoZoomFactor, 15 * rawZoomAt1x))
             device.videoZoomFactor = min(max(rawZoom, minimum), maximum)
             emit(.camera(CameraInfo(front: wantsFront, lenses: CameraLens.allCases.filter { backCameras[$0] != nil },
-                                    zoom: device.videoZoomFactor / rawZoomAt1x)))
+                                    zoom: device.videoZoomFactor / rawZoomAt1x,
+                                    supportsFarFocus: device.isLockingFocusWithCustomLensPositionSupported)))
         } catch { report(error) }
     }
 
@@ -331,6 +396,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             self.exportQueue.async {
                 do {
                     let data = try result.get()
+                    if captureEffects.filter == .original, captureEffects.distortion == .off {
+                        CaptureMedia.saveJPEG(data) { self.saved("Photo saved", error: $0) }
+                        return
+                    }
                     guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
                         throw CameraFailure.photoProcessing
                     }
@@ -364,7 +433,11 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
 
     private func prepareVideo(authorized: Bool, ticket: UUID) {
-        guard startTicket == ticket, foreground, session.isRunning, !session.isInterrupted else { return }
+        guard startTicket == ticket else { return }
+        guard foreground, session.isRunning, !session.isInterrupted else {
+            failVideo(CameraFailure.cameraUnavailable)
+            return
+        }
         guard authorized else { failVideo(CameraFailure.microphonePermission); return }
         do {
             try addMicrophone()
@@ -392,6 +465,16 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             throw CameraFailure.microphoneUnavailable
         }
         session.addOutput(audioOutput)
+        self.microphoneInput = microphoneInput
+    }
+
+    private func removeMicrophone() {
+        guard let microphoneInput = microphoneInput else { return }
+        self.microphoneInput = nil
+        session.beginConfiguration()
+        session.removeOutput(audioOutput)
+        session.removeInput(microphoneInput)
+        session.commitConfiguration()
     }
 
     private func stopVideo() {
@@ -399,6 +482,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         recording = nil
         audioSettings = nil
         activity = .saving
+        removeMicrophone()
         recorder.finish { [weak self] result in
             switch result {
             case let .success(url):
@@ -418,7 +502,147 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private func cancelVideoStart() {
         audioSettings = nil
         startTicket = nil
+        removeMicrophone()
         restoreReady()
+    }
+
+    private func updateFarFocus() {
+        guard let device = input?.device, device.isLockingFocusWithCustomLensPositionSupported else { return }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if exposureSettings.farFocus {
+                device.setFocusModeLocked(lensPosition: 1, completionHandler: nil)
+            } else if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            }
+        } catch { report(error) }
+    }
+
+    private func requestExposure() {
+        let run = ExposureRun(settings: exposureSettings, effects: effects)
+        exposure = run
+        activity = .preparingExposure
+        CaptureMedia.authorize { [weak self, weak run] allowed in
+            guard let self = self, let run = run else { return }
+            self.queue.async {
+                guard self.exposure === run else { return }
+                if allowed { self.armExposure(run) }
+                else { self.endExposure(save: false, error: CameraFailure.photoPermission) }
+            }
+        }
+    }
+
+    private func armExposure(_ run: ExposureRun) {
+        guard foreground, session.isRunning, !session.isInterrupted, let device = input?.device,
+              device.isExposureModeSupported(.custom) else {
+            endExposure(save: false, error: CameraFailure.exposureUnavailable)
+            return
+        }
+        let format = device.activeFormat
+        let duration = format.maxExposureDuration
+        guard duration.isNumeric, duration.seconds > 0 else {
+            endExposure(save: false, error: CameraFailure.exposureUnavailable)
+            return
+        }
+
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            run.camera = ExposureCameraState(device)
+            if run.settings.farFocus, device.isLockingFocusWithCustomLensPositionSupported {
+                device.setFocusModeLocked(lensPosition: 1, completionHandler: nil)
+            } else if device.isFocusModeSupported(.locked) {
+                device.focusMode = .locked
+            }
+            if device.isWhiteBalanceModeSupported(.locked) { device.whiteBalanceMode = .locked }
+            device.setExposureModeCustom(duration: duration, iso: format.maxISO) { [weak self, weak run] time in
+                guard let self = self, let run = run else { return }
+                self.queue.async {
+                    guard self.exposure === run else { return }
+                    if let deviceClock = self.videoOutput.connection(with: .video)?.inputPorts.first?.clock,
+                       let captureClock = self.session.synchronizationClock {
+                        run.adjustedTime = deviceClock.convertTime(time, to: captureClock)
+                    } else {
+                        run.adjustedTime = .invalid
+                    }
+                }
+            }
+        } catch {
+            endExposure(save: false, error: error)
+            return
+        }
+
+        queue.asyncAfter(deadline: .now() + max(6, duration.seconds * 3)) { [weak self, weak run] in
+            guard let self = self, let run = run, self.exposure === run, run.deadline == nil else { return }
+            self.endExposure(save: false, error: CameraFailure.exposureNoFrames)
+        }
+    }
+
+    private func stackFrame(_ image: CIImage, run: ExposureRun) {
+        if let deadline = run.deadline, DispatchTime.now() >= deadline {
+            endExposure(save: true)
+            return
+        }
+        do {
+            guard let metalDevice = metalDevice else { throw CameraFailure.exposureProcessing }
+            let accumulator = try run.accumulator ?? ExposureAccumulator(device: metalDevice, context: context,
+                                                                          size: image.extent.size,
+                                                                          style: run.settings.style)
+            run.accumulator = accumulator
+            let now = DispatchTime.now()
+            try accumulator.append(image)
+            if run.deadline == nil { startCountdown(run, at: now) }
+            if now >= run.nextPreview {
+                let snapshot = try accumulator.snapshot(fullResolution: false)
+                frames.store(run.effects.apply(to: snapshot))
+                run.nextPreview = now + .milliseconds(200)
+            }
+        } catch { endExposure(save: false, error: error) }
+    }
+
+    private func startCountdown(_ run: ExposureRun, at start: DispatchTime) {
+        let seconds = run.settings.seconds
+        let deadline = start + .seconds(seconds)
+        run.deadline = deadline
+        activity = .exposing(seconds)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: start + .seconds(1), repeating: .seconds(1), leeway: .milliseconds(20))
+        timer.setEventHandler { [weak self, weak run] in
+            guard let self = self, let run = run, self.exposure === run else { return }
+            let now = DispatchTime.now()
+            if now >= deadline {
+                self.endExposure(save: true)
+            } else {
+                let remaining = Double(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000
+                self.activity = .exposing(Int(ceil(remaining)))
+            }
+        }
+        run.timer = timer
+        timer.resume()
+    }
+
+    private func endExposure(save: Bool, error: Error? = nil) {
+        guard let run = exposure else { return }
+        exposure = nil
+        run.timer?.cancel()
+        do { try run.camera?.restore() }
+        catch { report(error) }
+        guard save, let accumulator = run.accumulator else {
+            restoreReady()
+            if let error = error { report(error) }
+            else if save { report(CameraFailure.exposureNoFrames) }
+            return
+        }
+
+        activity = .saving
+        do {
+            let image = run.effects.apply(to: try accumulator.snapshot(fullResolution: true))
+            let renderer = context
+            exportQueue.async { [weak self] in
+                CaptureMedia.saveImage(image, context: renderer) { self?.saved("Long exposure saved", error: $0) }
+            }
+        } catch { noticeAndReturn(error) }
     }
 
     private func handleSessionNotification(_ name: Notification.Name) {
@@ -428,6 +652,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
         if activity == .recording { stopVideo() }
         if activity == .startingVideo { cancelVideoStart() }
+        if activity.isExposing { endExposure(save: false) }
         frames.store(nil)
         if activity == .ready { activity = .unavailable }
         if foreground { emit(.notice("Camera interrupted", isError: true)) }

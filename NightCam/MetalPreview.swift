@@ -67,16 +67,17 @@ struct MetalPreview: UIViewRepresentable {
             }
 
             let bounds = CGRect(origin: .zero, size: size)
+            let black = CIImage(color: .black).cropped(to: bounds)
             if let image = image {
-                let fill = CGRect.cameraFill(imageSize: image.extent.size, viewSize: size)
-                let scale = fill.width / image.extent.width
+                let fit = CGRect.cameraFit(imageSize: image.extent.size, viewSize: size)
+                let scale = fit.width / image.extent.width
                 let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
-                                                  tx: fill.minX - image.extent.minX * scale,
-                                                  ty: fill.minY - image.extent.minY * scale)
-                context.render(image.transformed(by: transform), to: drawable.texture,
+                                                  tx: fit.minX - image.extent.minX * scale,
+                                                  ty: fit.minY - image.extent.minY * scale)
+                let preview = image.transformed(by: transform).composited(over: black)
+                context.render(preview, to: drawable.texture,
                                commandBuffer: buffer, bounds: bounds, colorSpace: colorSpace)
             } else {
-                let black = CIImage(color: .black).cropped(to: bounds)
                 context.render(black, to: drawable.texture, commandBuffer: buffer,
                                bounds: bounds, colorSpace: colorSpace)
             }

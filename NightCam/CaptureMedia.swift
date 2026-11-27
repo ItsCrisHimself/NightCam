@@ -27,6 +27,14 @@ enum CaptureMedia {
         }
     }
 
+    static func saveJPEG(_ data: Data, complete: @escaping (Error?) -> Void) {
+        let url = temporaryFile(extension: "jpg")
+        do {
+            try data.write(to: url, options: .atomic)
+            save(url, type: .photo, complete: complete)
+        } catch { complete(error) }
+    }
+
     static func save(_ url: URL, type: PHAssetResourceType, complete: @escaping (Error?) -> Void) {
         PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()

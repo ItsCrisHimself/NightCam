@@ -16,6 +16,9 @@ final class CameraModel: ObservableObject {
     @Published var effects = FrameEffects() {
         didSet { engine.setEffects(effects) }
     }
+    @Published var exposure = LongExposureSettings() {
+        didSet { engine.setExposureSettings(exposure) }
+    }
 
     init() {
         engine.onEvent = { [weak self] event in
@@ -38,6 +41,11 @@ final class CameraModel: ObservableObject {
 
     func dismissNotice(_ id: UUID) {
         if notice?.id == id { notice = nil }
+    }
+
+    func retry() {
+        notice = nil
+        engine.retry()
     }
 }
 
@@ -85,16 +93,20 @@ struct CameraView: View {
                     .font(.system(size: 20, weight: .semibold))
             }
             Spacer()
-            Button { camera.engine.flip() } label: {
-                Image(systemName: "camera.rotate")
+            let unavailable = camera.activity == .unavailable
+            Button {
+                if unavailable { camera.retry() }
+                else { camera.engine.flip() }
+            } label: {
+                Image(systemName: unavailable ? "arrow.clockwise" : "camera.rotate")
                     .font(.system(size: 18, weight: .medium))
                     .frame(width: 44, height: 44)
                     .background(panel, in: Circle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Switch camera")
-            .disabled(camera.activity != .ready)
-            .opacity(camera.activity == .ready ? 1 : 0.45)
+            .accessibilityLabel(unavailable ? "Retry camera" : "Switch camera")
+            .disabled(!camera.activity.canConfigure)
+            .opacity(camera.activity.canConfigure ? 1 : 0.45)
         }
         .padding(.horizontal, 19)
         .padding(.vertical, 8)
@@ -143,7 +155,7 @@ struct CameraView: View {
     }
 
     private func distortionHandle(in size: CGSize) -> some View {
-        let fill = CGRect.cameraFill(imageSize: camera.frameSize, viewSize: size)
+        let fit = CGRect.cameraFit(imageSize: camera.frameSize, viewSize: size)
         let center = camera.effects.center
         return ZStack {
             Circle().fill(.black.opacity(0.53)).frame(width: 28, height: 28)
@@ -158,13 +170,30 @@ struct CameraView: View {
                 guard canEditEffects else { return }
                 camera.effects.center = imagePoint(at: value.location, in: size)
             })
-        .position(x: max(14, min(size.width - 14, fill.minX + center.x * fill.width)),
-                  y: max(14, min(size.height - 14, fill.minY + center.y * fill.height)))
+        .position(x: max(14, min(size.width - 14, fit.minX + center.x * fit.width)),
+                  y: max(14, min(size.height - 14, fit.minY + center.y * fit.height)))
         .accessibilityLabel("Distortion center")
     }
 
     @ViewBuilder private var viewfinderStatus: some View {
-        if let notice = camera.notice {
+        if case let .exposing(seconds) = camera.activity {
+            Label("\(seconds) s", systemImage: "timer")
+                .font(.system(.headline, design: .monospaced).weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(accent)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.black.opacity(0.76), in: Capsule())
+                .accessibilityLabel("\(seconds) seconds remaining")
+        } else if camera.activity == .preparingExposure {
+            HStack(spacing: 8) {
+                ProgressView().tint(accent)
+                Text("Preparing exposure").font(.footnote.weight(.semibold))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.black.opacity(0.76), in: Capsule())
+        } else if let notice = camera.notice {
             Text(notice.message)
                 .font(.footnote.weight(.semibold))
                 .multilineTextAlignment(.center)
@@ -215,6 +244,7 @@ struct CameraView: View {
     private var controls: some View {
         VStack(spacing: 8) {
             effectsControls
+            if camera.mode == .longExposure { exposureControls }
             HStack(spacing: 3) {
                 ForEach(CameraMode.allCases) { mode in
                     let selected = camera.mode == mode
@@ -234,6 +264,53 @@ struct CameraView: View {
         }
         .padding(.top, 10)
         .padding(.bottom, 4)
+    }
+
+    private var exposureControls: some View {
+        VStack(spacing: 3) {
+            HStack(spacing: 8) {
+                Picker("Stacking mode", selection: $camera.exposure.style) {
+                    ForEach(ExposureStyle.allCases) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                Menu {
+                    Picker("Exposure duration", selection: $camera.exposure.seconds) {
+                        ForEach(LongExposureSettings.durations, id: \.self) { seconds in
+                            Text("\(seconds) seconds").tag(seconds)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Text("\(camera.exposure.seconds) s").monospacedDigit()
+                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 44)
+                    .background(panel, in: RoundedRectangle(cornerRadius: 9))
+                }
+                .accessibilityLabel("Exposure duration")
+                .accessibilityValue("\(camera.exposure.seconds) seconds")
+                Button { camera.exposure.farFocus.toggle() } label: {
+                    Label("Focus", systemImage: "infinity")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(camera.exposure.farFocus ? Color.black : .white)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .background(camera.exposure.farFocus ? accent : panel,
+                                    in: RoundedRectangle(cornerRadius: 9))
+                }
+                .accessibilityLabel("Lock focus at farthest distance")
+                .accessibilityValue(camera.exposure.farFocus ? "On" : "Off")
+                .disabled(!camera.info.supportsFarFocus)
+                .opacity(camera.info.supportsFarFocus ? 1 : 0.45)
+            }
+            .buttonStyle(.plain)
+            .disabled(camera.activity != .ready)
+            Text("Use a tripod")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 
     private var canEditEffects: Bool { camera.activity == .ready || camera.activity == .recording }
@@ -279,15 +356,32 @@ struct CameraView: View {
         .background(panel, in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private var shutter: some View {
+    @ViewBuilder private var shutter: some View {
+        if camera.activity.isExposing {
+            Button { camera.engine.shutter() } label: {
+                Label("Cancel", systemImage: "xmark")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 20)
+                    .frame(minHeight: 46)
+                    .background(panel, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .frame(height: 76)
+        } else {
+            captureButton
+        }
+    }
+
+    private var captureButton: some View {
         let video = camera.mode == .video
+        let long = camera.mode == .longExposure
         let stopping = camera.activity == .recording || camera.activity == .startingVideo
         return Button { camera.engine.shutter() } label: {
             ZStack {
                 Circle().strokeBorder(.white.opacity(0.9), lineWidth: 2)
                     .frame(width: 72, height: 72)
                 RoundedRectangle(cornerRadius: stopping ? 6 : 32)
-                    .fill(video ? Color(red: 0.97, green: 0.31, blue: 0.29) : .white)
+                    .fill(video ? Color(red: 0.97, green: 0.31, blue: 0.29) : long ? accent : .white)
                     .frame(width: stopping ? 27 : 58, height: stopping ? 27 : 58)
             }
             .frame(width: 78, height: 76)
@@ -296,11 +390,13 @@ struct CameraView: View {
         .buttonStyle(.plain)
         .disabled(camera.activity != .ready && !stopping)
         .opacity(camera.activity == .ready || stopping ? 1 : 0.5)
-        .accessibilityLabel(stopping ? "Stop recording" : video ? "Record video" : "Take photo")
+        .accessibilityLabel(stopping ? "Stop recording" : video ? "Record video" : long ? "Start long exposure" : "Take photo")
     }
 
     private func placeFocus(at point: CGPoint, in size: CGSize) {
         guard camera.activity == .ready || camera.activity == .recording else { return }
+        if camera.mode == .longExposure, camera.exposure.farFocus, camera.info.supportsFarFocus { return }
+        guard CGRect.cameraFit(imageSize: camera.frameSize, viewSize: size).contains(point) else { return }
         camera.engine.focus(at: imagePoint(at: point, in: size))
         focusPoint = point
         let token = UUID()
@@ -311,9 +407,9 @@ struct CameraView: View {
     }
 
     private func imagePoint(at point: CGPoint, in size: CGSize) -> CGPoint {
-        let fill = CGRect.cameraFill(imageSize: camera.frameSize, viewSize: size)
-        guard fill.width > 0, fill.height > 0 else { return CGPoint(x: 0.5, y: 0.5) }
-        return CGPoint(x: min(1, max(0, (point.x - fill.minX) / fill.width)),
-                       y: min(1, max(0, (point.y - fill.minY) / fill.height)))
+        let fit = CGRect.cameraFit(imageSize: camera.frameSize, viewSize: size)
+        guard fit.width > 0, fit.height > 0 else { return CGPoint(x: 0.5, y: 0.5) }
+        return CGPoint(x: min(1, max(0, (point.x - fit.minX) / fit.width)),
+                       y: min(1, max(0, (point.y - fit.minY) / fit.height)))
     }
 }

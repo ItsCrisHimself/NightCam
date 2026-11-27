@@ -19,6 +19,12 @@ jobs:
         run: |
           brew install xcodegen
           xcodegen generate
+      - name: Check Metal compiler
+        run: |
+          if ! xcrun --sdk iphoneos metal --version; then
+            xcodebuild -downloadComponent metalToolchain
+            xcrun --sdk iphoneos metal --version
+          fi
       - name: Build for iPhone
         run: |
           xcodebuild -version
@@ -30,11 +36,12 @@ jobs:
         run: |
           app="$RUNNER_TEMP/NightCamBuild/Build/Products/Release-iphoneos/NightCam.app"
           test -x "$app/NightCam"
+          test -s "$app/default.metallib"
           mkdir -p Payload
           cp -R "$app" Payload/
           zip -qry NightCam.ipa Payload
           unzip -tq NightCam.ipa
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: NightCam
           path: NightCam.ipa

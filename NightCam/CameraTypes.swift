@@ -3,6 +3,7 @@ import SwiftUI
 enum CameraMode: String, CaseIterable, Identifiable {
     case photo = "Photo"
     case video = "Video"
+    case longExposure = "Long Exposure"
 
     var id: Self { self }
 }
@@ -25,14 +26,23 @@ enum CameraLens: CGFloat, CaseIterable, Identifiable {
 
 enum CameraActivity: Equatable {
     case configuring, ready, unavailable, takingPhoto, startingVideo, recording, saving
+    case preparingExposure, exposing(Int)
 
     var canConfigure: Bool { self == .ready || self == .unavailable }
+
+    var isExposing: Bool {
+        switch self {
+        case .preparingExposure, .exposing: return true
+        default: return false
+        }
+    }
 }
 
 struct CameraInfo {
     var front = false
     var lenses = [CameraLens]()
     var zoom: CGFloat = 1
+    var supportsFarFocus = false
 }
 
 enum CameraEvent {
@@ -45,6 +55,7 @@ enum CameraEvent {
 enum CameraFailure: LocalizedError {
     case cameraUnavailable, cameraPermission, microphonePermission, microphoneUnavailable
     case photoPermission, photoProcessing, videoSetup, videoWriting, emptyVideo, saveFailed
+    case exposureUnavailable, exposureNoFrames, exposureProcessing
 
     var errorDescription: String? {
         switch self {
@@ -58,16 +69,19 @@ enum CameraFailure: LocalizedError {
         case .videoWriting: return "NightCam couldn't finish the recording."
         case .emptyVideo: return "No video with sound was captured. Try recording for longer."
         case .saveFailed: return "NightCam couldn't save to Photos."
+        case .exposureUnavailable: return "Manual exposure is unavailable on this camera. Try the 1× rear camera."
+        case .exposureNoFrames: return "The camera didn't deliver a long-exposure frame. Try again."
+        case .exposureProcessing: return "NightCam couldn't process the exposure stack."
         }
     }
 }
 
 extension CGRect {
-    static func cameraFill(imageSize: CGSize, viewSize: CGSize) -> CGRect {
+    static func cameraFit(imageSize: CGSize, viewSize: CGSize) -> CGRect {
         guard imageSize.width > 0, imageSize.height > 0 else {
             return CGRect(origin: .zero, size: viewSize)
         }
-        let scale = max(viewSize.width / imageSize.width, viewSize.height / imageSize.height)
+        let scale = min(viewSize.width / imageSize.width, viewSize.height / imageSize.height)
         let width = imageSize.width * scale
         let height = imageSize.height * scale
         return CGRect(x: (viewSize.width - width) / 2, y: (viewSize.height - height) / 2,

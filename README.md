@@ -1,0 +1,27 @@
+# NightCam
+
+Offline camera for iOS 16 or later. Capture filtered photos, record 1080p video with sound, or stack a long exposure and save it to Photos.
+
+## Build from Windows
+
+1. Create an empty **public** GitHub repository named `NightCam`. Leave the README, `.gitignore`, and license options unchecked. [Create the repository](https://github.com/new)
+2. Open PowerShell in this project folder and run the following. Paste the new repository’s HTTPS URL when prompted and sign in if Git asks.
+
+   ```powershell
+   git remote add origin (Read-Host 'Paste the HTTPS URL of your new GitHub repo')
+   git push -u origin main
+   ```
+
+3. Open **Actions → Build NightCam** in your GitHub repo. When the run turns green, download the **NightCam** artifact and extract `NightCam.ipa`. To build again, push a change or choose **Run workflow**.
+
+## Install on your iPhone
+
+1. Install Sideloadly and the **web versions** of iTunes and iCloud for Windows from its download page. If your existing iTunes came from the Microsoft Store, use the web installer instead. A free Apple Account works. [Sideloadly downloads](https://sideloadly.io/#download)
+2. Connect your unlocked iPhone by USB and tap **Trust**. Open Sideloadly, load `NightCam.ipa`, enter your Apple Account, enable automatic refresh, and click **Start**.
+3. If prompted, turn on **Settings → Privacy & Security → Developer Mode**, restart, and confirm. If iOS shows **Untrusted Developer**, trust your Apple Account under **Settings → General → VPN & Device Management**. [Apple Developer Mode](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)
+
+Free signing lasts seven days. Sideloadly can refresh automatically while the PC is on and the phone is reachable over USB or configured Wi-Fi sync. You can also reinstall the same IPA with the same account. [Sideloadly FAQ](https://sideloadly.io/faq)
+
+## Long Exposure
+
+Set the phone on a tripod, choose 5–60 seconds, then press the shutter. **Light** averages frames in linear RGB to reduce noise. **Trails** keeps the brightest pixels across frames. Each frame uses the active lens’s maximum exposure duration and ISO. The JPEG uses the complete video frame, up to 4K where supported. **∞ Focus** locks the farthest position exposed by the lens, which can vary by camera.
