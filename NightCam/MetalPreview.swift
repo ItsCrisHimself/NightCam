@@ -84,7 +84,9 @@ struct MetalPreview: UIViewRepresentable {
             displayedImage = image
             displayedSize = size
             buffer.addCompletedHandler { [available, image] _ in
-                withExtendedLifetime(image) { available.signal() }
+                withExtendedLifetime(image) {
+                    _ = available.signal()
+                }
             }
             buffer.present(drawable)
             buffer.commit()
