@@ -14,8 +14,8 @@ final class CameraModel: ObservableObject {
     @Published private(set) var frameSize = CGSize(width: 3, height: 4)
     @Published private(set) var notice: Notice?
     @Published private(set) var torsoTracking = TorsoTrackingStatus.off
-    @Published var filter = CameraFilter.original {
-        didSet { engine.setFilter(filter) }
+    @Published var look = CameraLook() {
+        didSet { engine.setLook(look) }
     }
     @Published var reshape = TorsoReshapeSettings() {
         didSet { engine.setReshape(reshape) }
@@ -63,6 +63,7 @@ struct CameraView: View {
     @State private var framing = ViewfinderFraming.fill
     @State private var viewOnly = false
     @State private var showAdjustments = false
+    @State private var showLookOptions = false
     @State private var showReshapeOptions = false
     @State private var manualDragCenter: CGPoint?
 
@@ -286,6 +287,7 @@ struct CameraView: View {
     private var adjustmentPanel: some View {
         VStack(spacing: 7) {
             effectsControls
+            if showLookOptions { lookOptions }
             if camera.mode != .longExposure, showReshapeOptions { reshapeOptions }
             if camera.mode == .longExposure { exposureControls }
         }
@@ -404,20 +406,90 @@ struct CameraView: View {
 
     private var effectsControls: some View {
         HStack(spacing: 8) {
-            Menu {
-                Picker("Filter", selection: $camera.filter) {
-                    ForEach(CameraFilter.allCases) { Text($0.rawValue).tag($0) }
+            VStack(spacing: 4) {
+                Menu {
+                    Picker("Filter", selection: $camera.look.filter) {
+                        Text(CameraFilter.original.rawValue).tag(CameraFilter.original)
+                        Section("Creative") {
+                            ForEach(CameraFilter.creative) { Text($0.rawValue).tag($0) }
+                        }
+                        Section("Classic") {
+                            ForEach(CameraFilter.classic) { Text($0.rawValue).tag($0) }
+                        }
+                    }
+                } label: {
+                    effectLabel(camera.look.filter.rawValue, selected: !camera.look.isNeutral)
                 }
-            } label: {
-                effectLabel(camera.filter.rawValue, icon: "camera.filters", selected: camera.filter != .original)
+                .accessibilityLabel("Filter")
+                .accessibilityValue(camera.look.filter.rawValue)
+                Button {
+                    showLookOptions.toggle()
+                    if showLookOptions { showReshapeOptions = false }
+                } label: {
+                    Label("Tune", systemImage: "dial.medium")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(showLookOptions ? accent : .white)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(panel, in: RoundedRectangle(cornerRadius: 10))
+                }
+                .accessibilityHint(showLookOptions ? "Hides filter sliders" : "Shows filter sliders")
             }
-            .accessibilityLabel("Filter")
-            .accessibilityValue(camera.filter.rawValue)
-            .frame(maxWidth: camera.mode == .longExposure ? .infinity : 135)
+            .frame(maxWidth: camera.mode == .longExposure ? .infinity : 158)
             if camera.mode != .longExposure { reshapeControls }
         }
         .buttonStyle(.plain)
         .disabled(!canEditEffects)
+    }
+
+    private var lookOptions: some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 12) {
+                lookSlider("Saturation", value: $camera.look.tuning.saturation)
+                lookSlider("Contrast", value: $camera.look.tuning.contrast)
+            }
+            HStack(spacing: 12) {
+                lookSlider("Warmth", value: $camera.look.tuning.warmth)
+                lookSlider("Exposure", value: $camera.look.tuning.exposure, range: -1.5...1.5, step: 0.1, showsStops: true)
+            }
+            HStack(spacing: 12) {
+                if camera.look.filter != .original {
+                    lookSlider("Filter strength", value: $camera.look.tuning.intensity, range: 0...1)
+                } else {
+                    Spacer(minLength: 0)
+                }
+                Button { camera.look.tuning = LookTuning() } label: {
+                    Text("Reset")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Reset filter tuning")
+            }
+        }
+        .tint(accent)
+        .padding(.horizontal, 10)
+        .padding(.top, 8)
+        .background(panel, in: RoundedRectangle(cornerRadius: 10))
+        .disabled(!canEditEffects)
+    }
+
+    private func lookSlider(_ title: String, value: Binding<Double>, range: ClosedRange<Double> = -1...1,
+                            step: Double = 0.05, showsStops: Bool = false) -> some View {
+        let amount = value.wrappedValue
+        let reading = showsStops ? "\(amount.formatted(.number.precision(.fractionLength(1)))) EV"
+            : "\(Int((amount * 100).rounded()))%"
+        return VStack(alignment: .leading, spacing: 1) {
+            HStack {
+                Text(title)
+                Spacer(minLength: 4)
+                Text(reading).monospacedDigit().foregroundStyle(.secondary)
+            }
+            .font(.caption)
+            .accessibilityHidden(true)
+            Slider(value: value, in: range, step: step) { Text(title) }
+                .accessibilityValue(reading)
+        }
     }
 
     private var reshapeControls: some View {
@@ -430,7 +502,10 @@ struct CameraView: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(camera.reshape.strength > 0 ? accent : Color.secondary)
                     .accessibilityHidden(true)
-                Button { showReshapeOptions.toggle() } label: {
+                Button {
+                    showReshapeOptions.toggle()
+                    if showReshapeOptions { showLookOptions = false }
+                } label: {
                     Image(systemName: "slider.horizontal.3")
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(showReshapeOptions ? accent : .white)
@@ -531,9 +606,8 @@ struct CameraView: View {
         }
     }
 
-    private func effectLabel(_ title: String, icon: String, selected: Bool) -> some View {
+    private func effectLabel(_ title: String, selected: Bool) -> some View {
         HStack(spacing: 7) {
-            Image(systemName: icon)
             Text(title).lineLimit(1)
             Spacer(minLength: 2)
             Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
@@ -541,7 +615,7 @@ struct CameraView: View {
         .font(.subheadline.weight(.medium))
         .foregroundStyle(selected ? accent : .white)
         .padding(.horizontal, 12)
-        .frame(maxWidth: .infinity, minHeight: 42)
+        .frame(maxWidth: .infinity, minHeight: 44)
         .background(panel, in: RoundedRectangle(cornerRadius: 10))
     }
 

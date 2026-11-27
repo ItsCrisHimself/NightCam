@@ -36,7 +36,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var recording: VideoRecorder?
     private var audioSettings: [String: Any]?
     private var startTicket: UUID?
-    private var filter = CameraFilter.original
+    private var look = CameraLook()
     private var reshape = TorsoReshapeSettings()
     private lazy var torsoTracker = TorsoTracker(captureQueue: queue)
     private var torsoTracking = TorsoTrackingStatus.off {
@@ -143,8 +143,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
     }
 
-    func setFilter(_ filter: CameraFilter) {
-        queue.async { [self] in self.filter = filter }
+    func setLook(_ look: CameraLook) {
+        queue.async { [self] in self.look = look }
     }
 
     func setReshape(_ settings: TorsoReshapeSettings) {
@@ -244,7 +244,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         } else {
             reshapedImage = source
         }
-        let image = filter.apply(to: reshapedImage)
+        let image = look.apply(to: reshapedImage)
         frames.store(image)
 
         guard timestamp.isNumeric else { return }
@@ -427,7 +427,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
         settings.photoQualityPrioritization = .balanced
         let renderer = context
-        let captureFilter = filter
+        let captureLook = look
         let captureReshape = reshape
         let reference = captureReshape.isTracking ? torsoTracker.captureReference : nil
         let capture = PhotoCapture { [weak self] result in
@@ -436,7 +436,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             self.exportQueue.async {
                 do {
                     let data = try result.get()
-                    if captureFilter == .original, captureReshape.strength == 0 {
+                    if captureLook.isNeutral, captureReshape.strength == 0 {
                         CaptureMedia.saveJPEG(data) { self.saved("Photo saved", error: $0) }
                         return
                     }
@@ -451,10 +451,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                     }
                     let unapplied = captureReshape.strength > 0 && reshaped == nil
                     let message = unapplied ? "Photo saved without reshape" : "Photo saved"
-                    if reshaped == nil, captureFilter == .original {
+                    if reshaped == nil, captureLook.isNeutral {
                         CaptureMedia.saveJPEG(data) { self.saved(message, error: $0) }
                     } else {
-                        CaptureMedia.saveImage(captureFilter.apply(to: reshaped ?? image), context: renderer) {
+                        CaptureMedia.saveImage(captureLook.apply(to: reshaped ?? image), context: renderer) {
                             self.saved(message, error: $0)
                         }
                     }
@@ -572,7 +572,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
 
     private func requestExposure() {
-        let run = ExposureRun(settings: exposureSettings, filter: filter)
+        let run = ExposureRun(settings: exposureSettings, look: look)
         exposure = run
         activity = .preparingExposure
         CaptureMedia.authorize { [weak self, weak run] allowed in
@@ -647,7 +647,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             if run.deadline == nil { startCountdown(run, at: now) }
             if now >= run.nextPreview {
                 let snapshot = try accumulator.snapshot(fullResolution: false)
-                frames.store(run.filter.apply(to: snapshot))
+                frames.store(run.look.apply(to: snapshot))
                 run.nextPreview = now + .milliseconds(200)
             }
         } catch { endExposure(save: false, error: error) }
@@ -689,7 +689,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
         activity = .saving
         do {
-            let image = run.filter.apply(to: try accumulator.snapshot(fullResolution: true))
+            let image = run.look.apply(to: try accumulator.snapshot(fullResolution: true))
             let renderer = context
             exportQueue.async { [weak self] in
                 CaptureMedia.saveImage(image, context: renderer) { self?.saved("Long exposure saved", error: $0) }

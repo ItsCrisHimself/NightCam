@@ -2,6 +2,10 @@ import CoreImage
 
 enum CameraFilter: String, CaseIterable, Identifiable {
     case original = "Original"
+    case anime = "Anime"
+    case animeNegative = "Anime Negative"
+    case neonInk = "Neon Ink"
+    case softPortrait = "Soft Portrait"
     case mono = "Mono"
     case noir = "Noir"
     case sepia = "Sepia"
@@ -15,16 +19,16 @@ enum CameraFilter: String, CaseIterable, Identifiable {
     case instant = "Instant"
 
     var id: Self { self }
+    static let creative: [Self] = [.anime, .animeNegative, .neonInk, .softPortrait]
+    static let classic = allCases.filter { $0 != .original && !creative.contains($0) }
 
     func apply(to image: CIImage) -> CIImage {
-        let extent = image.extent
-        return filtered(image).cropped(to: extent)
-            .transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
-    }
-
-    private func filtered(_ image: CIImage) -> CIImage {
         switch self {
         case .original: return image
+        case .anime: return CreativeLooks.illustrate(image, negative: false)
+        case .animeNegative: return CreativeLooks.illustrate(image, negative: true)
+        case .neonInk: return CreativeLooks.neon(image)
+        case .softPortrait: return CreativeLooks.portrait(image)
         case .mono: return image.applyingFilter("CIPhotoEffectMono")
         case .noir: return image.applyingFilter("CIPhotoEffectNoir")
         case .sepia: return image.applyingFilter("CISepiaTone", parameters: [kCIInputIntensityKey: 0.85])
@@ -45,6 +49,62 @@ enum CameraFilter: String, CaseIterable, Identifiable {
         case .chrome: return image.applyingFilter("CIPhotoEffectChrome")
         case .instant: return image.applyingFilter("CIPhotoEffectInstant")
         }
+    }
+}
+
+struct LookTuning {
+    var intensity = 1.0
+    var saturation = 0.0
+    var contrast = 0.0
+    var warmth = 0.0
+    var exposure = 0.0
+
+    var hasColorAdjustment: Bool {
+        saturation != 0 || contrast != 0 || warmth != 0 || exposure != 0
+    }
+
+    func apply(to image: CIImage) -> CIImage {
+        var output = image
+        if exposure != 0 {
+            output = output.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: exposure])
+        }
+        if warmth != 0 {
+            let offset = CGFloat(warmth)
+            output = output.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: 1 + offset * 0.22, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: 1 + offset * 0.025, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: 1 - offset * 0.30, w: 0)
+            ])
+        }
+        if saturation != 0 || contrast != 0 {
+            output = output.applyingFilter("CIColorControls", parameters: [
+                kCIInputSaturationKey: 1 + saturation,
+                kCIInputContrastKey: 1 + contrast * 0.40
+            ])
+        }
+        return output
+    }
+}
+
+struct CameraLook {
+    var filter = CameraFilter.original
+    var tuning = LookTuning()
+
+    var isNeutral: Bool {
+        (filter == .original || tuning.intensity == 0) && !tuning.hasColorAdjustment
+    }
+
+    func apply(to image: CIImage) -> CIImage {
+        let extent = image.extent
+        var output = image
+        if filter != .original, tuning.intensity > 0 {
+            let styled = filter.apply(to: image).cropped(to: extent)
+            output = tuning.intensity == 1 ? styled : image.applyingFilter("CIDissolveTransition", parameters: [
+                kCIInputTargetImageKey: styled, kCIInputTimeKey: tuning.intensity
+            ])
+        }
+        return tuning.apply(to: output).cropped(to: extent)
+            .transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
     }
 }
 

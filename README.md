@@ -4,6 +4,10 @@ Offline camera for iOS 16 or later. Capture filtered photos, record 1080p video 
 
 The preview fills the screen by default. Tap **View Only** to hide the camera controls and **Controls** to bring them back. **Fit** shows the full camera frame, including the edges cropped by **Fill**. Tap **Adjust** for filters, reshaping, and long-exposure settings.
 
+## Filters
+
+Open **Adjust** and choose **Anime**, **Anime Negative**, **Neon Ink**, **Soft Portrait**, or a classic preset. Tap **Tune** to set the filter strength, saturation, contrast, warmth, and exposure. Tuning also works with **Original**. The live preview shows the look applied to saved photos and video.
+
 ## Waist & Belly
 
 In Photo or Video, tap **Adjust**, raise **Waist & Belly**, and drag the target onto your waist. **Manual** holds the area in place. Open the sliders icon to adjust **Width** and **Height**. Choose **Front** for an even effect or **Belly left** or **Belly right** for a side view based on the preview. Anything inside the manual area can move, including a hand or the background. The guide is visible only in the viewfinder.

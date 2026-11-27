@@ -3,17 +3,13 @@ import Vision
 import simd
 
 enum TorsoWarp {
-    private static let library: Data? = {
-        guard let url = Bundle.main.url(forResource: "default", withExtension: "metallib") else { return nil }
-        return try? Data(contentsOf: url)
-    }()
     private static let kernel = makeKernel(named: "reshapeTorso")
     private static let manualKernel = makeKernel(named: "reshapeFixedTorso")
 
     static var isAvailable: Bool { kernel != nil }
 
     private static func makeKernel(named name: String) -> CIWarpKernel? {
-        guard let library = library else { return nil }
+        guard let library = ImageKernels.library else { return nil }
         return try? CIWarpKernel(functionName: name, fromMetalLibraryData: library)
     }
 
