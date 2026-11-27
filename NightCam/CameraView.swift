@@ -186,7 +186,6 @@ struct CameraView: View {
                 .background(.black.opacity(0.66), in: Circle())
                 .frame(width: 48, height: 48)
                 .contentShape(Rectangle())
-                .position(center)
                 .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .named("viewfinder"))
                     .onChanged { value in
                         let origin = manualDragCenter ?? center
@@ -197,6 +196,7 @@ struct CameraView: View {
                     .onEnded { _ in manualDragCenter = nil })
                 .accessibilityLabel("Manual waist target")
                 .accessibilityHint("Drag to place the target over your waist")
+                .position(center)
         }
         .onDisappear { manualDragCenter = nil }
     }
