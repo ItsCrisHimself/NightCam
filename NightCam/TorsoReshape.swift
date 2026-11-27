@@ -192,12 +192,20 @@ final class TorsoTracker {
         let prior = reference.flatMap { abs($0.pose.aspect - aspect) < 0.045 ? $0 : nil }
         guard let detection = detector.detect(in: handler, aspect: aspect, near: reference?.pose.center,
                                                previous: prior?.pose, outline: prior?.outline) else { return nil }
-        let matchingOutline = prior.flatMap { previous in
+        let match = prior.flatMap { previous in
             let centered = simd_distance(detection.pose.center, previous.pose.center) < 0.075
             let aligned = simd_dot(detection.pose.up, previous.pose.up) > 0.94
-            return centered && aligned ? previous.outline : nil
+            let scale = detection.pose.length / previous.pose.length
+            return centered && aligned && (0.85...1.15).contains(scale) ? previous : nil
         }
-        guard let outline = detection.outline ?? matchingOutline else { return nil }
-        return TorsoWarp.apply(to: image, pose: detection.pose, outline: outline, settings: settings)
+        guard let outline = detection.outline ?? match?.outline else { return nil }
+        let pose = detection.pose
+        let protectedPose = match.map { previous in
+            let arms = zip(pose.arms, previous.pose.arms).map { arm, priorArm in
+                arm ?? priorArm?.shifted(by: pose.hips - previous.pose.hips)
+            }
+            return pose.withArms(arms)
+        } ?? pose
+        return TorsoWarp.apply(to: image, pose: protectedPose, outline: outline, settings: settings)
     }
 }

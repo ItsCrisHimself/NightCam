@@ -98,11 +98,12 @@ struct TorsoPose {
             return abs(simd_dot(a - b, across)) / length
         }
         let breadth = spans.isEmpty ? previous?.projectedBreadth ?? 0.22 : spans.reduce(0, +) / Double(spans.count)
+        let up = delta / length
         self.init(hips: hips, shoulders: shoulders, aspect: aspect, projectedBreadth: breadth, arms:
             Self.arm(shoulder: leftShoulder, elbow: point(.leftElbow, confidence: 0.14),
-                     wrist: point(.leftWrist, confidence: 0.14), length: length)
+                     wrist: point(.leftWrist, confidence: 0.14), length: length, up: up)
             + Self.arm(shoulder: rightShoulder, elbow: point(.rightElbow, confidence: 0.14),
-                       wrist: point(.rightWrist, confidence: 0.14), length: length))
+                       wrist: point(.rightWrist, confidence: 0.14), length: length, up: up))
     }
 
     private init(hips: SIMD2<Double>, shoulders: SIMD2<Double>, aspect: Double,
@@ -131,11 +132,18 @@ struct TorsoPose {
     }
 
     private static func arm(shoulder: SIMD2<Double>?, elbow: SIMD2<Double>?, wrist: SIMD2<Double>?,
-                            length: Double) -> [ArmSegment?] {
+                            length: Double, up: SIMD2<Double>) -> [ArmSegment?] {
         let upper = elbow.flatMap { end in
             shoulder.map { ArmSegment(start: $0, end: end, radius: length * 0.105) }
         }
-        guard let wrist = wrist else { return [upper, nil] }
+        guard let wrist = wrist else {
+            guard let elbow = elbow else { return [upper, nil] }
+            let shoulderToElbow = shoulder.map { elbow - $0 } ?? (-up * length * 0.3)
+            // A hanging arm with a hidden wrist still needs protection below the elbow.
+            let hangsDown = simd_dot(shoulderToElbow, up) < -length * 0.14
+            let end = hangsDown ? elbow - up * (length * 0.42) : elbow
+            return [upper, ArmSegment(start: elbow, end: end, radius: length * 0.118)]
+        }
         let start = elbow ?? wrist
         let extensionVector = wrist - start
         let extensionScale = min(0.34, length * 0.15 / max(0.0001, simd_length(extensionVector)))
