@@ -36,7 +36,12 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var recording: VideoRecorder?
     private var audioSettings: [String: Any]?
     private var startTicket: UUID?
-    private var effects = FrameEffects()
+    private var filter = CameraFilter.original
+    private var reshapeStrength = 0.0
+    private lazy var torsoTracker = TorsoTracker(captureQueue: queue)
+    private var torsoTracking = TorsoTrackingStatus.off {
+        didSet { if torsoTracking != oldValue { emit(.torsoTracking(torsoTracking)) } }
+    }
     private var exposureSettings = LongExposureSettings()
     private var exposure: ExposureRun?
 
@@ -86,6 +91,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 if activity.isExposing { endExposure(save: false) }
                 if session.isRunning { session.stopRunning() }
                 frames.store(nil)
+                resetTorsoTracking()
                 if activity == .ready { activity = .unavailable }
             }
         }
@@ -118,6 +124,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             let previous = backLens
             backLens = lens
             if input?.device.isVirtualDevice == true || previous == lens {
+                resetTorsoTracking()
                 applyLens(lens)
             } else {
                 do { try configure() }
@@ -136,8 +143,16 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
     }
 
-    func setEffects(_ effects: FrameEffects) {
-        queue.async { [self] in self.effects = effects }
+    func setFilter(_ filter: CameraFilter) {
+        queue.async { [self] in self.filter = filter }
+    }
+
+    func setReshapeStrength(_ strength: Double) {
+        queue.async { [self] in
+            let wasEnabled = reshapeStrength > 0
+            reshapeStrength = strength
+            if wasEnabled != (strength > 0) { resetTorsoTracking() }
+        }
     }
 
     func setExposureSettings(_ settings: LongExposureSettings) {
@@ -211,7 +226,15 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             return
         }
         if mode == .longExposure, activity == .saving || exposure?.deadline != nil { return }
-        let image = effects.apply(to: source)
+        let trackedImage: CIImage
+        if mode != .longExposure, reshapeStrength > 0 {
+            let (reshaped, status) = torsoTracker.process(pixels, image: source, strength: reshapeStrength)
+            torsoTracking = status
+            trackedImage = reshaped
+        } else {
+            trackedImage = source
+        }
+        let image = filter.apply(to: trackedImage)
         frames.store(image)
 
         guard timestamp.isNumeric else { return }
@@ -266,6 +289,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         if session.isRunning { session.stopRunning() }
         frames.store(nil)
         frameSize = .zero
+        resetTorsoTracking()
         audioSettings = nil
         backCameras = [
             .ultraWide: AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back),
@@ -372,7 +396,11 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             let rawZoom = zoom * rawZoomAt1x
             let minimum = max(1, device.minAvailableVideoZoomFactor)
             let maximum = max(minimum, min(device.maxAvailableVideoZoomFactor, 15 * rawZoomAt1x))
-            device.videoZoomFactor = min(max(rawZoom, minimum), maximum)
+            let clamped = min(max(rawZoom, minimum), maximum)
+            if reshapeStrength > 0, abs(clamped - device.videoZoomFactor) > device.videoZoomFactor * 0.14 {
+                resetTorsoTracking()
+            }
+            device.videoZoomFactor = clamped
             emit(.camera(CameraInfo(front: wantsFront, lenses: CameraLens.allCases.filter { backCameras[$0] != nil },
                                     zoom: device.videoZoomFactor / rawZoomAt1x,
                                     supportsFarFocus: device.isLockingFocusWithCustomLensPositionSupported)))
@@ -389,22 +417,32 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
         settings.photoQualityPrioritization = .balanced
         let renderer = context
-        let captureEffects = effects
+        let captureFilter = filter
+        let captureStrength = reshapeStrength
+        let subject = torsoTracker.subjectCenter
         let capture = PhotoCapture { [weak self] result in
             guard let self = self else { return }
             self.queue.async { self.photoCapture = nil }
             self.exportQueue.async {
                 do {
                     let data = try result.get()
-                    if captureEffects.filter == .original, captureEffects.distortion == .off {
+                    if captureFilter == .original, captureStrength == 0 {
                         CaptureMedia.saveJPEG(data) { self.saved("Photo saved", error: $0) }
                         return
                     }
                     guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
                         throw CameraFailure.photoProcessing
                     }
-                    CaptureMedia.saveImage(captureEffects.apply(to: image), context: renderer) {
-                        self.saved("Photo saved", error: $0)
+                    let reshaped = captureStrength > 0
+                        ? TorsoTracker.reshapePhoto(image, strength: captureStrength, near: subject) : nil
+                    let untracked = captureStrength > 0 && reshaped == nil
+                    let message = untracked ? "Photo saved without reshape" : "Photo saved"
+                    if reshaped == nil, captureFilter == .original {
+                        CaptureMedia.saveJPEG(data) { self.saved(message, error: $0) }
+                    } else {
+                        CaptureMedia.saveImage(captureFilter.apply(to: reshaped ?? image), context: renderer) {
+                            self.saved(message, error: $0)
+                        }
                     }
                 } catch { self.saved("Photo saved", error: error) }
             }
@@ -520,7 +558,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
 
     private func requestExposure() {
-        let run = ExposureRun(settings: exposureSettings, effects: effects)
+        let run = ExposureRun(settings: exposureSettings, filter: filter)
         exposure = run
         activity = .preparingExposure
         CaptureMedia.authorize { [weak self, weak run] allowed in
@@ -595,7 +633,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             if run.deadline == nil { startCountdown(run, at: now) }
             if now >= run.nextPreview {
                 let snapshot = try accumulator.snapshot(fullResolution: false)
-                frames.store(run.effects.apply(to: snapshot))
+                frames.store(run.filter.apply(to: snapshot))
                 run.nextPreview = now + .milliseconds(200)
             }
         } catch { endExposure(save: false, error: error) }
@@ -637,7 +675,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
         activity = .saving
         do {
-            let image = run.effects.apply(to: try accumulator.snapshot(fullResolution: true))
+            let image = run.filter.apply(to: try accumulator.snapshot(fullResolution: true))
             let renderer = context
             exportQueue.async { [weak self] in
                 CaptureMedia.saveImage(image, context: renderer) { self?.saved("Long exposure saved", error: $0) }
@@ -654,8 +692,14 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         if activity == .startingVideo { cancelVideoStart() }
         if activity.isExposing { endExposure(save: false) }
         frames.store(nil)
+        resetTorsoTracking()
         if activity == .ready { activity = .unavailable }
         if foreground { emit(.notice("Camera interrupted", isError: true)) }
+    }
+
+    private func resetTorsoTracking() {
+        torsoTracker.reset()
+        torsoTracking = mode != .longExposure && reshapeStrength > 0 ? .searching : .off
     }
 
     private func saved(_ message: String, error: Error?) {

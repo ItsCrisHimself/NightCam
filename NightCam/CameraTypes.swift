@@ -49,7 +49,12 @@ enum CameraEvent {
     case activity(CameraActivity)
     case camera(CameraInfo)
     case frameSize(CGSize)
+    case torsoTracking(TorsoTrackingStatus)
     case notice(String, isError: Bool)
+}
+
+enum TorsoTrackingStatus: Equatable {
+    case off, searching, tracking, unavailable
 }
 
 enum CameraFailure: LocalizedError {

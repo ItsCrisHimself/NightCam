@@ -13,8 +13,12 @@ final class CameraModel: ObservableObject {
     @Published private(set) var info = CameraInfo()
     @Published private(set) var frameSize = CGSize(width: 3, height: 4)
     @Published private(set) var notice: Notice?
-    @Published var effects = FrameEffects() {
-        didSet { engine.setEffects(effects) }
+    @Published private(set) var torsoTracking = TorsoTrackingStatus.off
+    @Published var filter = CameraFilter.original {
+        didSet { engine.setFilter(filter) }
+    }
+    @Published var reshapeStrength = 0.0 {
+        didSet { engine.setReshapeStrength(reshapeStrength) }
     }
     @Published var exposure = LongExposureSettings() {
         didSet { engine.setExposureSettings(exposure) }
@@ -27,6 +31,7 @@ final class CameraModel: ObservableObject {
             case let .activity(activity): self.activity = activity
             case let .camera(info): self.info = info
             case let .frameSize(size): self.frameSize = size
+            case let .torsoTracking(status): self.torsoTracking = status
             case let .notice(message, isError): self.notice = Notice(message: message, isError: isError)
             }
         }
@@ -130,7 +135,6 @@ struct CameraView: View {
                         .position(point)
                         .allowsHitTesting(false)
                 }
-                if camera.effects.distortion != .off { distortionHandle(in: geometry.size) }
                 VStack {
                     viewfinderStatus
                     Spacer(minLength: 0)
@@ -138,7 +142,6 @@ struct CameraView: View {
                 }
                 .padding(12)
             }
-            .coordinateSpace(name: "viewfinder")
             .simultaneousGesture(MagnificationGesture()
                 .onChanged { value in
                     if pinchBase == nil { pinchBase = camera.info.zoom }
@@ -152,27 +155,6 @@ struct CameraView: View {
             RoundedRectangle(cornerRadius: 20).strokeBorder(.white.opacity(0.12))
                 .allowsHitTesting(false)
         }
-    }
-
-    private func distortionHandle(in size: CGSize) -> some View {
-        let fit = CGRect.cameraFit(imageSize: camera.frameSize, viewSize: size)
-        let center = camera.effects.center
-        return ZStack {
-            Circle().fill(.black.opacity(0.53)).frame(width: 28, height: 28)
-            Image(systemName: "scope")
-                .font(.system(size: 19, weight: .medium))
-                .foregroundStyle(accent)
-        }
-        .frame(width: 48, height: 48)
-        .contentShape(Rectangle())
-        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("viewfinder"))
-            .onChanged { value in
-                guard canEditEffects else { return }
-                camera.effects.center = imagePoint(at: value.location, in: size)
-            })
-        .position(x: max(14, min(size.width - 14, fit.minX + center.x * fit.width)),
-                  y: max(14, min(size.height - 14, fit.minY + center.y * fit.height)))
-        .accessibilityLabel("Distortion center")
     }
 
     @ViewBuilder private var viewfinderStatus: some View {
@@ -318,28 +300,53 @@ struct CameraView: View {
     private var effectsControls: some View {
         HStack(spacing: 8) {
             Menu {
-                Picker("Filter", selection: $camera.effects.filter) {
+                Picker("Filter", selection: $camera.filter) {
                     ForEach(CameraFilter.allCases) { Text($0.rawValue).tag($0) }
                 }
             } label: {
-                effectLabel(camera.effects.filter.rawValue, icon: "camera.filters",
-                            selected: camera.effects.filter != .original)
+                effectLabel(camera.filter.rawValue, icon: "camera.filters", selected: camera.filter != .original)
             }
             .accessibilityLabel("Filter")
-            .accessibilityValue(camera.effects.filter.rawValue)
-            Menu {
-                Picker("Distortion", selection: $camera.effects.distortion) {
-                    ForEach(CameraDistortion.allCases) { Text($0.rawValue).tag($0) }
-                }
-            } label: {
-                effectLabel(camera.effects.distortion.rawValue, icon: "circle.hexagongrid",
-                            selected: camera.effects.distortion != .off)
-            }
-            .accessibilityLabel("Distortion")
-            .accessibilityValue(camera.effects.distortion.rawValue)
+            .accessibilityValue(camera.filter.rawValue)
+            .frame(maxWidth: camera.mode == .longExposure ? .infinity : 135)
+            if camera.mode != .longExposure { reshapeControls }
         }
         .buttonStyle(.plain)
         .disabled(!canEditEffects)
+    }
+
+    private var reshapeControls: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text("Waist & Belly")
+                    .font(.subheadline.weight(.medium))
+                Spacer(minLength: 4)
+                Text(camera.reshapeStrength == 0 ? "Off" : "\(Int((camera.reshapeStrength * 100).rounded()))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(camera.reshapeStrength > 0 ? accent : Color.secondary)
+                    .accessibilityHidden(true)
+            }
+            Slider(value: $camera.reshapeStrength, in: 0...1, step: 0.05) {
+                Text("Waist and belly reshape strength")
+            }
+            .tint(accent)
+            if camera.reshapeStrength > 0 {
+                Text(torsoStatusLabel)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(panel, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var torsoStatusLabel: String {
+        switch camera.torsoTracking {
+        case .off, .searching: return "Frame your shoulders and hips"
+        case .tracking: return "Torso tracked"
+        case .unavailable: return "Reshape unavailable"
+        }
     }
 
     private func effectLabel(_ title: String, icon: String, selected: Bool) -> some View {

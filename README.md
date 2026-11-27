@@ -2,6 +2,10 @@
 
 Offline camera for iOS 16 or later. Capture filtered photos, record 1080p video with sound, or stack a long exposure and save it to Photos.
 
+## Waist & Belly
+
+In Photo or Video, frame one person with shoulders and hips visible and raise the **Waist & Belly** slider. It reshapes the live preview and saves the effect in photos and videos. Detection runs on the device using Apple Vision. Side or back views can work when the camera has a clear view of the torso. Tight crops, overlapping arms, and low light can affect tracking. Set the slider to **Off** to turn it off.
+
 ## Build from Windows
 
 1. Create an empty **public** GitHub repository named `NightCam`. Leave the README, `.gitignore`, and license options unchecked. [Create the repository](https://github.com/new)

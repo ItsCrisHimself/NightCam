@@ -19,7 +19,7 @@ struct LongExposureSettings {
 
 final class ExposureRun {
     let settings: LongExposureSettings
-    let effects: FrameEffects
+    let filter: CameraFilter
     var camera: ExposureCameraState?
     var adjustedTime: CMTime?
     var accumulator: ExposureAccumulator?
@@ -27,9 +27,9 @@ final class ExposureRun {
     var nextPreview = DispatchTime.now()
     var timer: DispatchSourceTimer?
 
-    init(settings: LongExposureSettings, effects: FrameEffects) {
+    init(settings: LongExposureSettings, filter: CameraFilter) {
         self.settings = settings
-        self.effects = effects
+        self.filter = filter
     }
 }
 

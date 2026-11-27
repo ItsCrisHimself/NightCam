@@ -1,5 +1,4 @@
 import CoreImage
-import CoreImage.CIFilterBuiltins
 
 enum CameraFilter: String, CaseIterable, Identifiable {
     case original = "Original"
@@ -18,6 +17,12 @@ enum CameraFilter: String, CaseIterable, Identifiable {
     var id: Self { self }
 
     func apply(to image: CIImage) -> CIImage {
+        let extent = image.extent
+        return filtered(image).cropped(to: extent)
+            .transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
+    }
+
+    private func filtered(_ image: CIImage) -> CIImage {
         switch self {
         case .original: return image
         case .mono: return image.applyingFilter("CIPhotoEffectMono")
@@ -40,71 +45,6 @@ enum CameraFilter: String, CaseIterable, Identifiable {
         case .chrome: return image.applyingFilter("CIPhotoEffectChrome")
         case .instant: return image.applyingFilter("CIPhotoEffectInstant")
         }
-    }
-}
-
-enum CameraDistortion: String, CaseIterable, Identifiable {
-    case off = "No Distortion"
-    case bump = "Bump"
-    case pinch = "Pinch"
-    case twirl = "Twirl"
-    case vortex = "Vortex"
-    case glass = "Glass Lozenge"
-    case kaleidoscope = "Kaleidoscope"
-
-    var id: Self { self }
-
-    func apply(to image: CIImage, center: CGPoint) -> CIImage {
-        guard self != .off else { return image }
-        let extent = image.extent
-        let point = CGPoint(x: extent.minX + center.x * extent.width, y: extent.maxY - center.y * extent.height)
-        let shortSide = min(extent.width, extent.height)
-        let source = image.clampedToExtent()
-        var parameters: [String: Any] = [kCIInputCenterKey: CIVector(cgPoint: point),
-                                        kCIInputRadiusKey: shortSide * 0.37]
-        let filterName: String
-        switch self {
-        case .off: return image
-        case .bump:
-            filterName = "CIBumpDistortion"
-            parameters[kCIInputScaleKey] = 0.55
-        case .pinch:
-            filterName = "CIPinchDistortion"
-            parameters[kCIInputScaleKey] = 0.63
-        case .twirl:
-            filterName = "CITwirlDistortion"
-            parameters[kCIInputAngleKey] = 2.4
-        case .vortex:
-            filterName = "CIVortexDistortion"
-            parameters[kCIInputAngleKey] = 6.0
-        case .glass:
-            let filter = CIFilter.glassLozenge()
-            filter.inputImage = source
-            filter.point0 = CGPoint(x: point.x - shortSide * 0.12, y: point.y)
-            filter.point1 = CGPoint(x: point.x + shortSide * 0.12, y: point.y)
-            filter.radius = Float(shortSide * 0.14)
-            filter.refraction = 1.7
-            return filter.outputImage?.cropped(to: extent) ?? image
-        case .kaleidoscope:
-            filterName = "CIKaleidoscope"
-            parameters.removeValue(forKey: kCIInputRadiusKey)
-            parameters["inputCount"] = 6
-            parameters[kCIInputAngleKey] = 0.25
-        }
-        return source.applyingFilter(filterName, parameters: parameters).cropped(to: extent)
-    }
-}
-
-struct FrameEffects {
-    var filter = CameraFilter.original
-    var distortion = CameraDistortion.off
-    var center = CGPoint(x: 0.5, y: 0.5)
-
-    func apply(to image: CIImage) -> CIImage {
-        let extent = image.extent
-        let effected = filter.apply(to: distortion.apply(to: image, center: center))
-        return effected.cropped(to: extent)
-            .transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
     }
 }
 
