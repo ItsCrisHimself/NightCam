@@ -26,6 +26,8 @@ targets:
       path: NightCam/Info.plist
       properties:
         CFBundleDisplayName: NightCam
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSCameraUsageDescription: NightCam uses the camera to take photos and record video.
         NSMicrophoneUsageDescription: NightCam uses the microphone to record sound with video.
         NSPhotoLibraryAddUsageDescription: NightCam saves your photos and videos to your photo library.
