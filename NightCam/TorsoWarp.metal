@@ -2,34 +2,72 @@
 
 using namespace metal;
 
-[[stitchable]] float2 reshapeTorso(float4 hipsAndAxis, float2 lengthAndAmount,
-                                   float3 leftWidths, float3 rightWidths,
+static float armClearance(float4 arm, float height, float center, float direction,
+                          float radius, float anchor) {
+    const float bottom = min(arm.y, arm.w);
+    const float top = max(arm.y, arm.w);
+    const float verticalGap = max(bottom - height, height - top);
+    const float protection = 1.0f - smoothstep(radius, radius + 0.065f, verticalGap);
+    if (protection == 0.0f) { return anchor; }
+
+    // Find the part of the arm that can intersect this torso row, including a margin.
+    const float dy = arm.w - arm.y;
+    float t0 = 0.0f;
+    float t1 = 1.0f;
+    if (abs(dy) > 0.001f) {
+        const float a = (height - radius - arm.y) / dy;
+        const float b = (height + radius - arm.y) / dy;
+        t0 = clamp(min(a, b), 0.0f, 1.0f);
+        t1 = clamp(max(a, b), 0.0f, 1.0f);
+    }
+    const float x0 = (mix(arm.x, arm.z, t0) - center) * direction;
+    const float x1 = (mix(arm.x, arm.z, t1) - center) * direction;
+    if (max(x0, x1) + radius <= 0.0f) { return anchor; }
+    const float nearest = clamp(min(x0, x1) - radius, 0.0f, anchor);
+    return mix(anchor, nearest, protection);
+}
+
+static float radiusAt(float4 widths, float height) {
+    const float hip = smoothstep(-0.12f, 0.10f, height);
+    const float waist = smoothstep(0.10f, 0.31f, height);
+    const float ribs = smoothstep(0.31f, 0.52f, height);
+    return mix(mix(mix(widths.x, widths.y, hip), widths.z, waist), widths.w, ribs);
+}
+
+[[stitchable]] float2 reshapeTorso(float4 hipsAndAxis, float4 shape,
+                                   float4 leftWidths, float4 rightWidths,
+                                   float4 upperLeft, float4 lowerLeft, float4 upperRight, float4 lowerRight,
                                    coreimage::destination destination) {
     const float2 point = destination.coord();
     const float2 up = hipsAndAxis.zw;
     const float2 across = float2(up.y, -up.x);
-    const float2 offset = point - hipsAndAxis.xy;
-    const float height = dot(offset, up) / lengthAndAmount.x;
-    if (height <= 0.04f || height >= 0.69f) { return point; }
+    const float2 offset = (point - hipsAndAxis.xy) / shape.x;
+    const float height = dot(offset, up);
+    const float target = height - shape.z;
+    if (target <= -0.24f || target >= 0.52f) { return point; }
 
-    // The outline is measured at the lower belly, waist and lower ribs.
-    const float lower = smoothstep(0.19f, 0.37f, height);
-    const float upper = smoothstep(0.37f, 0.55f, height);
-    const float left = mix(mix(leftWidths.x, leftWidths.y, lower), leftWidths.z, upper);
-    const float right = mix(mix(rightWidths.x, rightWidths.y, lower), rightWidths.z, upper);
-    const float center = (right - left) * 0.27f;
-    const float acrossTorso = dot(offset, across) - center;
-    const float sign = acrossTorso < 0.0f ? -1.0f : 1.0f;
-    const float halfWidth = sign < 0.0f ? left + center : right - center;
-    const float distance = abs(acrossTorso);
-    const float anchor = halfWidth * 1.28f;
+    const float left = radiusAt(leftWidths, height);
+    const float right = radiusAt(rightWidths, height);
+    const float center = (right - left) * 0.20f;
+    const float relativeX = dot(offset, across) - center;
+    const float direction = relativeX < 0.0f ? -1.0f : 1.0f;
+    const float halfWidth = direction < 0.0f ? left + center : right - center;
+    const float distance = abs(relativeX);
+    float anchor = halfWidth * 1.26f;
     if (distance >= anchor) { return point; }
 
-    // Inverse mapping keeps the center fixed and meets the nearby background smoothly.
-    const float taper = smoothstep(0.04f, 0.29f, height) * (1.0f - smoothstep(0.44f, 0.69f, height));
-    const float shift = halfWidth * lengthAndAmount.y * taper;
+    anchor = armClearance(upperLeft, height, center, direction, 0.105f, anchor);
+    anchor = armClearance(lowerLeft, height, center, direction, 0.118f, anchor);
+    anchor = armClearance(upperRight, height, center, direction, 0.105f, anchor);
+    anchor = armClearance(lowerRight, height, center, direction, 0.118f, anchor);
+    const float freeSpace = anchor - halfWidth;
+    if (distance >= anchor || freeSpace <= 0.0f) { return point; }
+
+    const float taper = smoothstep(-0.24f, 0.06f, target) * (1.0f - smoothstep(0.23f, 0.52f, target));
+    const float sideWeight = 1.0f - max(0.0f, -direction * shape.w) * 0.93f;
+    const float shift = min(halfWidth * shape.y * taper * sideWeight, freeSpace * 0.78f);
     const float edge = halfWidth - shift;
     const float weight = distance < edge ? smoothstep(0.0f, edge, distance)
         : 1.0f - smoothstep(edge, anchor, distance);
-    return point + across * (sign * shift * weight);
+    return point + across * (direction * shift * weight * shape.x);
 }

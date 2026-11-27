@@ -4,7 +4,7 @@ Offline camera for iOS 16 or later. Capture filtered photos, record 1080p video 
 
 ## Waist & Belly
 
-In Photo or Video, frame one person with shoulders and hips visible and raise the **Waist & Belly** slider. It reshapes the live preview and saves the effect in photos and videos. Detection runs on the device using Apple Vision. Side or back views can work when the camera has a clear view of the torso. Tight crops, overlapping arms, and low light can affect tracking. Set the slider to **Off** to turn it off.
+In Photo or Video, frame one person with shoulders and hips visible and raise the **Waist & Belly** slider. It reshapes the live preview and saves the effect in photos and videos. Tap the sliders icon to move the target **Lower** or **Higher**. When standing sideways, choose **Belly left** or **Belly right** based on the preview. Arm protection reduces the effect where a tracked arm or hand overlaps the area. Detection runs on the device using Apple Vision. Set strength to **Off** to turn it off.
 
 ## Build from Windows
 

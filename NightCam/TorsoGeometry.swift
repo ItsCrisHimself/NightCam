@@ -1,30 +1,162 @@
-import CoreImage
 import Vision
 import simd
 
-struct TorsoGeometry {
-    // Distances are expressed in image widths so both axes have the same scale.
+enum TorsoProfile: String, CaseIterable, Identifiable {
+    case auto = "Auto"
+    case bellyLeft = "Belly left"
+    case bellyRight = "Belly right"
+
+    var id: Self { self }
+}
+
+struct TorsoReshapeSettings {
+    var strength = 0.0
+    var height = 0.0
+    var profile = TorsoProfile.auto
+}
+
+// Distances use image widths, giving both axes the same scale.
+struct ArmSegment {
+    let start: SIMD2<Double>
+    let end: SIMD2<Double>
+    let radius: Double
+
+    func distance(to point: SIMD2<Double>) -> Double {
+        let direction = end - start
+        let position = simd_dot(point - start, direction) / max(simd_length_squared(direction), 0.000001)
+        return simd_distance(point, start + direction * min(1, max(0, position)))
+    }
+
+    func shifted(by offset: SIMD2<Double>) -> ArmSegment {
+        ArmSegment(start: start + offset, end: end + offset, radius: radius)
+    }
+}
+
+struct TorsoPose {
     let hips: SIMD2<Double>
     let shoulders: SIMD2<Double>
-    let left: SIMD3<Double>
-    let right: SIMD3<Double>
     let aspect: Double
+    let projectedBreadth: Double
+    let arms: [ArmSegment?]
 
-    var subjectCenter: SIMD2<Double> {
-        let center = (hips + shoulders) * 0.5
-        return SIMD2(center.x, center.y / aspect)
+    var length: Double { simd_distance(hips, shoulders) }
+    var up: SIMD2<Double> { (shoulders - hips) / length }
+    var across: SIMD2<Double> { SIMD2(up.y, -up.x) }
+    var center: SIMD2<Double> {
+        let middle = (hips + shoulders) * 0.5
+        return SIMD2(middle.x, middle.y / aspect)
     }
 
-    func following(_ next: TorsoGeometry) -> TorsoGeometry {
-        let movement = max(simd_distance(hips, next.hips), simd_distance(shoulders, next.shoulders))
-        let length = simd_distance(next.hips, next.shoulders)
-        let fraction = min(1, 0.34 + 3 * movement / length)
-        return TorsoGeometry(hips: hips + (next.hips - hips) * fraction,
-                             shoulders: shoulders + (next.shoulders - shoulders) * fraction,
-                             left: left + (next.left - left) * fraction,
-                             right: right + (next.right - right) * fraction,
-                             aspect: next.aspect)
+    init?(_ observation: VNHumanBodyPoseObservation, aspect: Double, previous: TorsoPose?) {
+        guard let joints = try? observation.recognizedPoints(.all) else { return nil }
+        func point(_ name: VNHumanBodyPoseObservation.JointName, confidence: Float = 0.20) -> SIMD2<Double>? {
+            guard let joint = joints[name], joint.confidence >= confidence else { return nil }
+            let x = Double(joint.location.x)
+            let y = Double(joint.location.y)
+            guard (0...1).contains(x), (0...1).contains(y) else { return nil }
+            return SIMD2(x, y * aspect)
+        }
+
+        let leftShoulder = point(.leftShoulder)
+        let rightShoulder = point(.rightShoulder)
+        let leftHip = point(.leftHip, confidence: 0.16)
+        let rightHip = point(.rightHip, confidence: 0.16)
+        let neck = point(.neck)
+        let root = point(.root, confidence: 0.16)
+        var shoulders = Self.midpoint(leftShoulder, rightShoulder) ?? neck
+        var hips = Self.midpoint(leftHip, rightHip) ?? root
+
+        // A single visible shoulder/hip pair is useful in profile. Keep the pair on the same side.
+        if let left = leftShoulder, let hip = leftHip, rightShoulder == nil || rightHip == nil {
+            shoulders = shoulders ?? left
+            hips = hips ?? hip
+        } else if let right = rightShoulder, let hip = rightHip {
+            shoulders = shoulders ?? right
+            hips = hips ?? hip
+        }
+        shoulders = shoulders ?? leftShoulder ?? rightShoulder
+        hips = hips ?? leftHip ?? rightHip
+
+        if let previous = previous {
+            let axis = previous.shoulders - previous.hips
+            if let hips = hips, shoulders == nil, simd_distance(hips, previous.hips) < previous.length * 0.28 {
+                shoulders = hips + axis
+            }
+            if let shoulders = shoulders, hips == nil,
+               simd_distance(shoulders, previous.shoulders) < previous.length * 0.28 {
+                hips = shoulders - axis
+            }
+        }
+        guard let hips = hips, let shoulders = shoulders else { return nil }
+        let delta = shoulders - hips
+        let length = simd_length(delta)
+        guard length > 0.105 * min(1, aspect), delta.y > 0.40 * length else { return nil }
+
+        let across = SIMD2(delta.y, -delta.x) / length
+        let spans = [(leftShoulder, rightShoulder), (leftHip, rightHip)].compactMap { pair -> Double? in
+            guard let a = pair.0, let b = pair.1 else { return nil }
+            return abs(simd_dot(a - b, across)) / length
+        }
+        let breadth = spans.isEmpty ? previous?.projectedBreadth ?? 0.22 : spans.reduce(0, +) / Double(spans.count)
+        self.init(hips: hips, shoulders: shoulders, aspect: aspect, projectedBreadth: breadth, arms:
+            Self.arm(shoulder: leftShoulder, elbow: point(.leftElbow, confidence: 0.14),
+                     wrist: point(.leftWrist, confidence: 0.14), length: length)
+            + Self.arm(shoulder: rightShoulder, elbow: point(.rightElbow, confidence: 0.14),
+                       wrist: point(.rightWrist, confidence: 0.14), length: length))
     }
+
+    private init(hips: SIMD2<Double>, shoulders: SIMD2<Double>, aspect: Double,
+                 projectedBreadth: Double, arms: [ArmSegment?]) {
+        self.hips = hips
+        self.shoulders = shoulders
+        self.aspect = aspect
+        self.projectedBreadth = projectedBreadth
+        self.arms = arms
+    }
+
+    func following(_ next: TorsoPose, fraction: Double) -> TorsoPose {
+        TorsoPose(hips: hips + (next.hips - hips) * fraction,
+                  shoulders: shoulders + (next.shoulders - shoulders) * fraction, aspect: next.aspect,
+                  projectedBreadth: projectedBreadth + (next.projectedBreadth - projectedBreadth) * fraction,
+                  arms: next.arms)
+    }
+
+    func withArms(_ segments: [ArmSegment?]) -> TorsoPose {
+        TorsoPose(hips: hips, shoulders: shoulders, aspect: aspect, projectedBreadth: projectedBreadth, arms: segments)
+    }
+
+    private static func midpoint(_ a: SIMD2<Double>?, _ b: SIMD2<Double>?) -> SIMD2<Double>? {
+        guard let a = a, let b = b else { return nil }
+        return (a + b) * 0.5
+    }
+
+    private static func arm(shoulder: SIMD2<Double>?, elbow: SIMD2<Double>?, wrist: SIMD2<Double>?,
+                            length: Double) -> [ArmSegment?] {
+        let upper = elbow.flatMap { end in
+            shoulder.map { ArmSegment(start: $0, end: end, radius: length * 0.105) }
+        }
+        guard let wrist = wrist else { return [upper, nil] }
+        let start = elbow ?? wrist
+        let extensionVector = wrist - start
+        let extensionScale = min(0.34, length * 0.15 / max(0.0001, simd_length(extensionVector)))
+        let lower = ArmSegment(start: start, end: wrist + extensionVector * extensionScale, radius: length * 0.118)
+        return [upper, lower]
+    }
+}
+
+struct TorsoOutline {
+    // Left and right radii at four heights, measured as fractions of torso length.
+    let left: SIMD4<Double>
+    let right: SIMD4<Double>
+
+    func following(_ next: TorsoOutline, fraction: Double) -> TorsoOutline {
+        TorsoOutline(left: left + (next.left - left) * fraction, right: right + (next.right - right) * fraction)
+    }
+}
+
+struct TorsoDetection {
+    let pose: TorsoPose
+    let outline: TorsoOutline?
 }
 
 final class TorsoDetector {
@@ -36,73 +168,28 @@ final class TorsoDetector {
         person.outputPixelFormat = kCVPixelFormatType_OneComponent8
     }
 
-    func detect(in handler: VNImageRequestHandler, aspect: Double, near preferred: SIMD2<Double>?) -> TorsoGeometry? {
+    func detect(in handler: VNImageRequestHandler, aspect: Double, near preferred: SIMD2<Double>?,
+                previous: TorsoPose?, outline: TorsoOutline?) -> TorsoDetection? {
         guard (try? handler.perform([pose])) != nil else { return nil }
-        let poses = (pose.results ?? []).compactMap { TorsoPose($0, aspect: aspect) }
-        let ordered = poses.filter { torso in
+        let poses = (pose.results ?? []).compactMap { TorsoPose($0, aspect: aspect, previous: previous) }
+        let candidates = poses.filter { torso in
             guard let preferred = preferred else { return true }
-            return simd_distance(torso.center, preferred) < 0.22
-        }.sorted { $0.score(near: preferred) > $1.score(near: preferred) }
-        guard !ordered.isEmpty, (try? handler.perform([person])) != nil,
-              let mask = person.results?.first?.pixelBuffer else { return nil }
-        guard CVPixelBufferLockBaseAddress(mask, .readOnly) == kCVReturnSuccess else { return nil }
+            return simd_distance(torso.center, preferred) < 0.30
+        }
+        let selected = candidates.max { a, b in
+            if let preferred = preferred {
+                return simd_distance(a.center, preferred) > simd_distance(b.center, preferred)
+            }
+            return a.length / (1 + 2 * abs(a.center.x - 0.5)) < b.length / (1 + 2 * abs(b.center.x - 0.5))
+        }
+        guard let torso = selected else { return nil }
+        guard (try? handler.perform([person])) != nil, let mask = person.results?.first?.pixelBuffer,
+              CVPixelBufferLockBaseAddress(mask, .readOnly) == kCVReturnSuccess else {
+            return TorsoDetection(pose: torso, outline: nil)
+        }
         defer { CVPixelBufferUnlockBaseAddress(mask, .readOnly) }
-        guard let buffer = PersonMask(mask, aspect: aspect) else { return nil }
-        for torso in ordered {
-            if let geometry = buffer.measure(torso) { return geometry }
-        }
-        return nil
-    }
-}
-
-private struct TorsoPose {
-    let hips: SIMD2<Double>
-    let shoulders: SIMD2<Double>
-    let aspect: Double
-
-    var length: Double { simd_distance(hips, shoulders) }
-    var up: SIMD2<Double> { (shoulders - hips) / length }
-    var across: SIMD2<Double> { SIMD2(up.y, -up.x) }
-    var center: SIMD2<Double> {
-        let middle = (hips + shoulders) * 0.5
-        return SIMD2(middle.x, middle.y / aspect)
-    }
-
-    init?(_ observation: VNHumanBodyPoseObservation, aspect: Double) {
-        guard let joints = try? observation.recognizedPoints(.torso) else { return nil }
-        func point(_ name: VNHumanBodyPoseObservation.JointName) -> SIMD2<Double>? {
-            guard let joint = joints[name], joint.confidence >= 0.25 else { return nil }
-            let x = Double(joint.location.x)
-            let y = Double(joint.location.y)
-            guard x.isFinite, y.isFinite, (0...1).contains(x), (0...1).contains(y) else { return nil }
-            return SIMD2(x, y * aspect)
-        }
-
-        let leftShoulder = point(.leftShoulder)
-        let rightShoulder = point(.rightShoulder)
-        let leftHip = point(.leftHip)
-        let rightHip = point(.rightHip)
-        let shoulders = Self.midpoint(leftShoulder, rightShoulder) ?? point(.neck)
-            ?? leftShoulder ?? rightShoulder
-        let hips = Self.midpoint(leftHip, rightHip) ?? point(.root) ?? leftHip ?? rightHip
-        guard let hips = hips, let shoulders = shoulders else { return nil }
-
-        let delta = shoulders - hips
-        let length = simd_length(delta)
-        guard length > 0.12 * min(1, aspect), delta.y > 0.45 * length else { return nil }
-        self.hips = hips
-        self.shoulders = shoulders
-        self.aspect = aspect
-    }
-
-    func score(near preferred: SIMD2<Double>?) -> Double {
-        if let preferred = preferred { return -simd_distance(center, preferred) }
-        return length / (1 + 2 * abs(center.x - 0.5))
-    }
-
-    private static func midpoint(_ a: SIMD2<Double>?, _ b: SIMD2<Double>?) -> SIMD2<Double>? {
-        guard let a = a, let b = b else { return nil }
-        return (a + b) * 0.5
+        let result = PersonMask(mask, aspect: aspect)?.measure(torso, fallback: outline)
+        return TorsoDetection(pose: torso, outline: result)
     }
 }
 
@@ -123,39 +210,71 @@ private struct PersonMask {
         self.aspect = aspect
     }
 
-    func measure(_ torso: TorsoPose) -> TorsoGeometry? {
+    func measure(_ torso: TorsoPose, fallback: TorsoOutline?) -> TorsoOutline? {
         let length = torso.length
-        let across = torso.across
-        let step = max(1.25 / Double(width), length / 64)
-        var left = SIMD3<Double>.zero
-        var right = SIMD3<Double>.zero
-        for (index, height) in [0.19, 0.37, 0.55].enumerated() {
-            var widths = [SIMD2<Double>]()
-            for row in [height - 0.024, height, height + 0.024] {
-                let center = torso.hips + torso.up * (row * length)
-                guard let alpha = sample(center), alpha >= 128,
-                      let a = edge(from: center, direction: -across, step: step, limit: length * 0.88),
-                      let b = edge(from: center, direction: across, step: step, limit: length * 0.88),
-                      min(a, b) >= step * 2, a + b >= length * 0.24, a + b <= length * 1.38 else { continue }
-                widths.append(SIMD2(a, b))
+        let step = max(1.15 / Double(width), length / 68)
+        let arms = torso.arms.compactMap { $0 }
+        let rows = [-0.12, 0.10, 0.31, 0.52].map { position in
+            let samples = [position - 0.026, position, position + 0.026].map { row in
+                measureRow(torso, height: row, step: step, arms: arms)
             }
-            guard widths.count >= 2 else { return nil }
-            let middle = widths.sorted { $0.x + $0.y < $1.x + $1.y }[widths.count / 2]
-            left[index] = middle.x
-            right[index] = middle.y
+            return (median(samples.compactMap { $0.0 }), median(samples.compactMap { $0.1 }))
         }
-        return TorsoGeometry(hips: torso.hips, shoulders: torso.shoulders, left: left, right: right, aspect: aspect)
+        let left = rows.map { $0.0 }
+        let right = rows.map { $0.1 }
+        guard left.compactMap({ $0 }).count + right.compactMap({ $0 }).count >= 2 else { return nil }
+        return TorsoOutline(left: complete(left, other: right, fallback: fallback?.left),
+                            right: complete(right, other: left, fallback: fallback?.right))
     }
 
-    private func edge(from center: SIMD2<Double>, direction: SIMD2<Double>, step: Double, limit: Double) -> Double? {
+    private func median(_ values: [Double]) -> Double? {
+        guard !values.isEmpty else { return nil }
+        let sorted = values.sorted()
+        return (sorted[(sorted.count - 1) / 2] + sorted[sorted.count / 2]) * 0.5
+    }
+
+    private func complete(_ side: [Double?], other: [Double?], fallback: SIMD4<Double>?) -> SIMD4<Double> {
+        var values = SIMD4<Double>.zero
+        for index in side.indices {
+            let neighbor = side.indices.sorted { abs($0 - index) < abs($1 - index) }
+                .compactMap { side[$0] }.first
+            values[index] = side[index] ?? fallback?[index] ?? neighbor ?? other[index].map { $0 * 0.75 } ?? 0.22
+        }
+        return values
+    }
+
+    private func measureRow(_ torso: TorsoPose, height: Double, step: Double,
+                            arms: [ArmSegment]) -> (Double?, Double?) {
+        let length = torso.length
+        let axis = torso.across
+        let center = torso.hips + torso.up * (height * length)
+        let candidates = [0, 0.07, -0.07, 0.14, -0.14].map { $0 * length }
+        guard let offset = candidates.first(where: { (sample(center + axis * $0) ?? 0) >= 128 }) else {
+            return (nil, nil)
+        }
+        let start = center + axis * offset
+        let left = edge(from: start, direction: -axis, step: step, limit: length * 0.79, arms: arms)
+        let right = edge(from: start, direction: axis, step: step, limit: length * 0.79, arms: arms)
+        func radius(_ value: Double?, offset: Double) -> Double? {
+            guard let value = value else { return nil }
+            let scaled = (value + offset) / length
+            return (0.07...0.72).contains(scaled) ? scaled : nil
+        }
+        return (radius(left, offset: -offset), radius(right, offset: offset))
+    }
+
+    private func edge(from center: SIMD2<Double>, direction: SIMD2<Double>, step: Double,
+                      limit: Double, arms: [ArmSegment]) -> Double? {
         var firstOutside: Double?
         var distance = step
         while distance <= limit {
-            guard let alpha = sample(center + direction * distance) else { return nil }
+            let point = center + direction * distance
+            guard let alpha = sample(point) else { return nil }
             if alpha < 128 {
                 if let edge = firstOutside { return edge - step * 0.5 }
                 firstOutside = distance
             } else {
+                if arms.contains(where: { $0.distance(to: point) < $0.radius * 0.82 }) { return nil }
                 firstOutside = nil
             }
             distance += step

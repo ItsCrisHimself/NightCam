@@ -17,8 +17,8 @@ final class CameraModel: ObservableObject {
     @Published var filter = CameraFilter.original {
         didSet { engine.setFilter(filter) }
     }
-    @Published var reshapeStrength = 0.0 {
-        didSet { engine.setReshapeStrength(reshapeStrength) }
+    @Published var reshape = TorsoReshapeSettings() {
+        didSet { engine.setReshape(reshape) }
     }
     @Published var exposure = LongExposureSettings() {
         didSet { engine.setExposureSettings(exposure) }
@@ -60,6 +60,7 @@ struct CameraView: View {
     @State private var pinchBase: CGFloat?
     @State private var focusPoint: CGPoint?
     @State private var focusToken = UUID()
+    @State private var showReshapeOptions = false
 
     private let background = Color(red: 0.046, green: 0.054, blue: 0.065)
     private let panel = Color(red: 0.098, green: 0.111, blue: 0.129)
@@ -226,6 +227,7 @@ struct CameraView: View {
     private var controls: some View {
         VStack(spacing: 8) {
             effectsControls
+            if camera.mode != .longExposure, showReshapeOptions { reshapeOptions }
             if camera.mode == .longExposure { exposureControls }
             HStack(spacing: 3) {
                 ForEach(CameraMode.allCases) { mode in
@@ -321,16 +323,25 @@ struct CameraView: View {
                 Text("Waist & Belly")
                     .font(.subheadline.weight(.medium))
                 Spacer(minLength: 4)
-                Text(camera.reshapeStrength == 0 ? "Off" : "\(Int((camera.reshapeStrength * 100).rounded()))%")
+                Text(camera.reshape.strength == 0 ? "Off" : "\(Int((camera.reshape.strength * 100).rounded()))%")
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(camera.reshapeStrength > 0 ? accent : Color.secondary)
+                    .foregroundStyle(camera.reshape.strength > 0 ? accent : Color.secondary)
                     .accessibilityHidden(true)
+                Button { showReshapeOptions.toggle() } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(showReshapeOptions ? accent : .white)
+                        .frame(width: 32, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Reshape settings")
             }
-            Slider(value: $camera.reshapeStrength, in: 0...1, step: 0.05) {
+            Slider(value: $camera.reshape.strength, in: 0...1, step: 0.05) {
                 Text("Waist and belly reshape strength")
             }
             .tint(accent)
-            if camera.reshapeStrength > 0 {
+            if camera.reshape.strength > 0 {
                 Text(torsoStatusLabel)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -339,6 +350,35 @@ struct CameraView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(panel, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var reshapeOptions: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 9) {
+                Text("Lower").font(.caption)
+                Slider(value: $camera.reshape.height, in: -1...1, step: 0.1) { Text("Reshape target height") }
+                    .tint(accent)
+                Text("Higher").font(.caption)
+                Button { camera.reshape.height = 0 } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Reset reshape height")
+            }
+            Text("Profile · belly position on screen")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Picker("Profile", selection: $camera.reshape.profile) {
+                ForEach(TorsoProfile.allCases) { profile in Text(profile.rawValue).tag(profile) }
+            }
+            .pickerStyle(.segmented)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(panel, in: RoundedRectangle(cornerRadius: 10))
+        .disabled(!canEditEffects)
     }
 
     private var torsoStatusLabel: String {
