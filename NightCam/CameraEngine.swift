@@ -34,6 +34,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var recording: VideoRecorder?
     private var audioSettings: [String: Any]?
     private var startTicket: UUID?
+    private var effects = FrameEffects()
 
     override init() {
         super.init()
@@ -122,6 +123,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
     }
 
+    func setEffects(_ effects: FrameEffects) {
+        queue.async { [self] in self.effects = effects }
+    }
+
     func focus(at point: CGPoint) {
         queue.async { [self] in
             guard activity == .ready || activity == .recording, let device = input?.device else { return }
@@ -167,7 +172,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             return
         }
         guard let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let image = CIImage(cvPixelBuffer: pixels)
+        let image = effects.apply(to: CIImage(cvPixelBuffer: pixels))
         if frameSize != image.extent.size {
             frameSize = image.extent.size
             emit(.frameSize(frameSize))
@@ -319,6 +324,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
         settings.photoQualityPrioritization = .balanced
         let renderer = context
+        let captureEffects = effects
         let capture = PhotoCapture { [weak self] result in
             guard let self = self else { return }
             self.queue.async { self.photoCapture = nil }
@@ -328,7 +334,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                     guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
                         throw CameraFailure.photoProcessing
                     }
-                    CaptureMedia.saveImage(image, context: renderer) { self.saved("Photo saved", error: $0) }
+                    CaptureMedia.saveImage(captureEffects.apply(to: image), context: renderer) {
+                        self.saved("Photo saved", error: $0)
+                    }
                 } catch { self.saved("Photo saved", error: error) }
             }
         }

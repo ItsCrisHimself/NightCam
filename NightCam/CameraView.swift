@@ -13,6 +13,9 @@ final class CameraModel: ObservableObject {
     @Published private(set) var info = CameraInfo()
     @Published private(set) var frameSize = CGSize(width: 3, height: 4)
     @Published private(set) var notice: Notice?
+    @Published var effects = FrameEffects() {
+        didSet { engine.setEffects(effects) }
+    }
 
     init() {
         engine.onEvent = { [weak self] event in
@@ -115,6 +118,7 @@ struct CameraView: View {
                         .position(point)
                         .allowsHitTesting(false)
                 }
+                if camera.effects.distortion != .off { distortionHandle(in: geometry.size) }
                 VStack {
                     viewfinderStatus
                     Spacer(minLength: 0)
@@ -122,6 +126,7 @@ struct CameraView: View {
                 }
                 .padding(12)
             }
+            .coordinateSpace(name: "viewfinder")
             .simultaneousGesture(MagnificationGesture()
                 .onChanged { value in
                     if pinchBase == nil { pinchBase = camera.info.zoom }
@@ -135,6 +140,27 @@ struct CameraView: View {
             RoundedRectangle(cornerRadius: 20).strokeBorder(.white.opacity(0.12))
                 .allowsHitTesting(false)
         }
+    }
+
+    private func distortionHandle(in size: CGSize) -> some View {
+        let fill = CGRect.cameraFill(imageSize: camera.frameSize, viewSize: size)
+        let center = camera.effects.center
+        return ZStack {
+            Circle().fill(.black.opacity(0.53)).frame(width: 28, height: 28)
+            Image(systemName: "scope")
+                .font(.system(size: 19, weight: .medium))
+                .foregroundStyle(accent)
+        }
+        .frame(width: 48, height: 48)
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("viewfinder"))
+            .onChanged { value in
+                guard canEditEffects else { return }
+                camera.effects.center = imagePoint(at: value.location, in: size)
+            })
+        .position(x: max(14, min(size.width - 14, fill.minX + center.x * fill.width)),
+                  y: max(14, min(size.height - 14, fill.minY + center.y * fill.height)))
+        .accessibilityLabel("Distortion center")
     }
 
     @ViewBuilder private var viewfinderStatus: some View {
@@ -187,7 +213,8 @@ struct CameraView: View {
     }
 
     private var controls: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 8) {
+            effectsControls
             HStack(spacing: 3) {
                 ForEach(CameraMode.allCases) { mode in
                     let selected = camera.mode == mode
@@ -207,6 +234,49 @@ struct CameraView: View {
         }
         .padding(.top, 10)
         .padding(.bottom, 4)
+    }
+
+    private var canEditEffects: Bool { camera.activity == .ready || camera.activity == .recording }
+
+    private var effectsControls: some View {
+        HStack(spacing: 8) {
+            Menu {
+                Picker("Filter", selection: $camera.effects.filter) {
+                    ForEach(CameraFilter.allCases) { Text($0.rawValue).tag($0) }
+                }
+            } label: {
+                effectLabel(camera.effects.filter.rawValue, icon: "camera.filters",
+                            selected: camera.effects.filter != .original)
+            }
+            .accessibilityLabel("Filter")
+            .accessibilityValue(camera.effects.filter.rawValue)
+            Menu {
+                Picker("Distortion", selection: $camera.effects.distortion) {
+                    ForEach(CameraDistortion.allCases) { Text($0.rawValue).tag($0) }
+                }
+            } label: {
+                effectLabel(camera.effects.distortion.rawValue, icon: "circle.hexagongrid",
+                            selected: camera.effects.distortion != .off)
+            }
+            .accessibilityLabel("Distortion")
+            .accessibilityValue(camera.effects.distortion.rawValue)
+        }
+        .buttonStyle(.plain)
+        .disabled(!canEditEffects)
+    }
+
+    private func effectLabel(_ title: String, icon: String, selected: Bool) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: icon)
+            Text(title).lineLimit(1)
+            Spacer(minLength: 2)
+            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+        }
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(selected ? accent : .white)
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, minHeight: 42)
+        .background(panel, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var shutter: some View {
@@ -231,15 +301,19 @@ struct CameraView: View {
 
     private func placeFocus(at point: CGPoint, in size: CGSize) {
         guard camera.activity == .ready || camera.activity == .recording else { return }
-        let fill = CGRect.cameraFill(imageSize: camera.frameSize, viewSize: size)
-        guard fill.width > 0, fill.height > 0 else { return }
-        camera.engine.focus(at: CGPoint(x: (point.x - fill.minX) / fill.width,
-                                       y: (point.y - fill.minY) / fill.height))
+        camera.engine.focus(at: imagePoint(at: point, in: size))
         focusPoint = point
         let token = UUID()
         focusToken = token
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
             if focusToken == token { focusPoint = nil }
         }
+    }
+
+    private func imagePoint(at point: CGPoint, in size: CGSize) -> CGPoint {
+        let fill = CGRect.cameraFill(imageSize: camera.frameSize, viewSize: size)
+        guard fill.width > 0, fill.height > 0 else { return CGPoint(x: 0.5, y: 0.5) }
+        return CGPoint(x: min(1, max(0, (point.x - fill.minX) / fill.width)),
+                       y: min(1, max(0, (point.y - fill.minY) / fill.height)))
     }
 }
