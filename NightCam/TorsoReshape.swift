@@ -3,13 +3,33 @@ import Vision
 import simd
 
 enum TorsoWarp {
-    private static let kernel: CIWarpKernel? = {
-        guard let url = Bundle.main.url(forResource: "default", withExtension: "metallib"),
-              let library = try? Data(contentsOf: url) else { return nil }
-        return try? CIWarpKernel(functionName: "reshapeTorso", fromMetalLibraryData: library)
+    private static let library: Data? = {
+        guard let url = Bundle.main.url(forResource: "default", withExtension: "metallib") else { return nil }
+        return try? Data(contentsOf: url)
     }()
+    private static let kernel = makeKernel(named: "reshapeTorso")
+    private static let manualKernel = makeKernel(named: "reshapeFixedTorso")
 
     static var isAvailable: Bool { kernel != nil }
+
+    private static func makeKernel(named name: String) -> CIWarpKernel? {
+        guard let library = library else { return nil }
+        return try? CIWarpKernel(functionName: name, fromMetalLibraryData: library)
+    }
+
+    static func applyManual(to image: CIImage, settings: TorsoReshapeSettings) -> CIImage? {
+        let extent = image.extent
+        let amount = min(1, max(0, settings.strength)) * 0.23
+        guard amount > 0, extent.width > 0, extent.height > 0 else { return image }
+        let guide = settings.manual.guide(in: CGRect(origin: .zero, size: extent.size))
+        let target = CIVector(x: extent.minX + guide.midX, y: extent.maxY - guide.midY,
+                              z: guide.width / 2, w: guide.height / 2)
+        let strengthAndSide = CIVector(x: CGFloat(amount), y: CGFloat(settings.manual.profile.direction))
+        let padding = ceil(guide.width / 2 * CGFloat(amount)) + 2
+        return manualKernel?.apply(extent: extent, roiCallback: { _, rect in
+            rect.insetBy(dx: -padding, dy: -1).intersection(extent)
+        }, image: image, arguments: [target, strengthAndSide])
+    }
 
     static func apply(to image: CIImage, pose: TorsoPose, outline: TorsoOutline,
                       settings: TorsoReshapeSettings, visibility: Double = 1) -> CIImage? {
@@ -41,14 +61,10 @@ enum TorsoWarp {
     }
 
     private static func profileBias(_ profile: TorsoProfile, pose: TorsoPose, outline: TorsoOutline) -> Double {
-        switch profile {
-        case .bellyLeft: return -1
-        case .bellyRight: return 1
-        case .auto:
-            let profileAmount = min(1, max(0, (0.48 - pose.projectedBreadth) / 0.30))
-            let asymmetry = (outline.right.y + outline.right.z) - (outline.left.y + outline.left.z)
-            return profileAmount * min(0.56, max(-0.56, asymmetry * 2))
-        }
+        guard profile == .auto else { return profile.direction }
+        let profileAmount = min(1, max(0, (0.48 - pose.projectedBreadth) / 0.30))
+        let asymmetry = (outline.right.y + outline.right.z) - (outline.left.y + outline.left.z)
+        return profileAmount * min(0.56, max(-0.56, asymmetry * 2))
     }
 
     private static func vector(_ values: SIMD4<Double>) -> CIVector {

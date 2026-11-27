@@ -2,6 +2,29 @@
 
 using namespace metal;
 
+static float sampleShift(float distance, float radius, float anchor, float shift) {
+    const float edge = radius - shift;
+    const float weight = distance < edge ? smoothstep(0.0f, edge, distance)
+        : 1.0f - smoothstep(edge, anchor, distance);
+    return shift * weight;
+}
+
+[[stitchable]] float2 reshapeFixedTorso(float4 target, float2 strengthAndSide,
+                                        coreimage::destination destination) {
+    const float2 point = destination.coord();
+    const float2 offset = point - target.xy;
+    const float height = abs(offset.y) / target.w;
+    const float distance = abs(offset.x);
+    if (height >= 1.0f || distance >= target.z) { return point; }
+
+    const float radius = target.z / 1.30f;
+    const float direction = offset.x < 0.0f ? -1.0f : 1.0f;
+    const float sideWeight = 1.0f - max(0.0f, -direction * strengthAndSide.y) * 0.96f;
+    const float taper = 1.0f - smoothstep(0.16f, 1.0f, height);
+    const float shift = radius * strengthAndSide.x * sideWeight * taper;
+    return point + float2(direction * sampleShift(distance, radius, target.z, shift), 0.0f);
+}
+
 static float armClearance(float4 arm, float height, float center, float direction,
                           float radius, float anchor) {
     const float bottom = min(arm.y, arm.w);
@@ -66,8 +89,5 @@ static float radiusAt(float4 widths, float height) {
     const float taper = smoothstep(-0.24f, 0.06f, target) * (1.0f - smoothstep(0.23f, 0.52f, target));
     const float sideWeight = 1.0f - max(0.0f, -direction * shape.w) * 0.93f;
     const float shift = min(halfWidth * shape.y * taper * sideWeight, freeSpace * 0.78f);
-    const float edge = halfWidth - shift;
-    const float weight = distance < edge ? smoothstep(0.0f, edge, distance)
-        : 1.0f - smoothstep(edge, anchor, distance);
-    return point + across * (direction * shift * weight * shape.x);
+    return point + across * (direction * sampleShift(distance, halfWidth, anchor, shift) * shape.x);
 }

@@ -61,6 +61,7 @@ struct CameraView: View {
     @State private var focusPoint: CGPoint?
     @State private var focusToken = UUID()
     @State private var showReshapeOptions = false
+    @State private var manualDragCenter: CGPoint?
 
     private let background = Color(red: 0.046, green: 0.054, blue: 0.065)
     private let panel = Color(red: 0.098, green: 0.111, blue: 0.129)
@@ -136,6 +137,10 @@ struct CameraView: View {
                         .position(point)
                         .allowsHitTesting(false)
                 }
+                if canEditEffects, camera.mode != .longExposure, camera.reshape.mode == .manual,
+                   camera.reshape.strength > 0 || showReshapeOptions {
+                    manualGuide(in: geometry.size)
+                }
                 VStack {
                     viewfinderStatus
                     Spacer(minLength: 0)
@@ -143,6 +148,7 @@ struct CameraView: View {
                 }
                 .padding(12)
             }
+            .coordinateSpace(name: "viewfinder")
             .simultaneousGesture(MagnificationGesture()
                 .onChanged { value in
                     if pinchBase == nil { pinchBase = camera.info.zoom }
@@ -156,6 +162,43 @@ struct CameraView: View {
             RoundedRectangle(cornerRadius: 20).strokeBorder(.white.opacity(0.12))
                 .allowsHitTesting(false)
         }
+    }
+
+    private func manualGuide(in viewSize: CGSize) -> some View {
+        let frame = CGRect.cameraFit(imageSize: camera.frameSize, viewSize: viewSize)
+        let guide = camera.reshape.manual.guide(in: frame)
+        let center = CGPoint(x: guide.midX, y: guide.midY)
+        return ZStack {
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(.black.opacity(0.48), lineWidth: 3)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(accent.opacity(0.9), style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
+                }
+                .frame(width: guide.width, height: guide.height)
+                .position(center)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            Image(systemName: "plus.viewfinder")
+                .font(.system(size: 19, weight: .semibold))
+                .foregroundStyle(accent)
+                .padding(5)
+                .background(.black.opacity(0.66), in: Circle())
+                .frame(width: 48, height: 48)
+                .contentShape(Rectangle())
+                .position(center)
+                .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .named("viewfinder"))
+                    .onChanged { value in
+                        let origin = manualDragCenter ?? center
+                        manualDragCenter = origin
+                        let moved = CGPoint(x: origin.x + value.translation.width, y: origin.y + value.translation.height)
+                        camera.reshape.manual.center = imagePoint(at: moved, in: viewSize)
+                    }
+                    .onEnded { _ in manualDragCenter = nil })
+                .accessibilityLabel("Manual waist target")
+                .accessibilityHint("Drag to place the target over your waist")
+        }
+        .onDisappear { manualDragCenter = nil }
     }
 
     @ViewBuilder private var viewfinderStatus: some View {
@@ -354,26 +397,51 @@ struct CameraView: View {
 
     private var reshapeOptions: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 9) {
-                Text("Lower").font(.caption)
-                Slider(value: $camera.reshape.height, in: -1...1, step: 0.1) { Text("Reshape target height") }
-                    .tint(accent)
-                Text("Higher").font(.caption)
-                Button { camera.reshape.height = 0 } label: {
-                    Image(systemName: "arrow.counterclockwise")
-                        .font(.caption.weight(.semibold))
-                        .frame(width: 32, height: 32)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Reset reshape height")
-            }
-            Text("Profile · belly position on screen")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Picker("Profile", selection: $camera.reshape.profile) {
-                ForEach(TorsoProfile.allCases) { profile in Text(profile.rawValue).tag(profile) }
+            Picker("Reshape mode", selection: $camera.reshape.mode) {
+                ForEach(TorsoReshapeMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
             }
             .pickerStyle(.segmented)
+            if camera.reshape.mode == .manual {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("Width").font(.caption)
+                        Slider(value: $camera.reshape.manual.width, in: ManualTorsoTarget.widthRange) { Text("Target width") }
+                    }
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("Height").font(.caption)
+                        Slider(value: $camera.reshape.manual.height, in: ManualTorsoTarget.heightRange) { Text("Target height") }
+                    }
+                    Button {
+                        let defaults = ManualTorsoTarget()
+                        camera.reshape.manual.center = defaults.center
+                        camera.reshape.manual.width = defaults.width
+                        camera.reshape.manual.height = defaults.height
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 32, height: 32)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Reset manual target")
+                }
+                .tint(accent)
+                profilePicker(selection: $camera.reshape.manual.profile, manual: true)
+            } else {
+                HStack(spacing: 9) {
+                    Text("Lower").font(.caption)
+                    Slider(value: $camera.reshape.height, in: -1...1, step: 0.1) { Text("Reshape target height") }
+                        .tint(accent)
+                    Text("Higher").font(.caption)
+                    Button { camera.reshape.height = 0 } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 32, height: 32)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Reset reshape height")
+                }
+                profilePicker(selection: $camera.reshape.profile, manual: false)
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -381,7 +449,21 @@ struct CameraView: View {
         .disabled(!canEditEffects)
     }
 
+    private func profilePicker(selection: Binding<TorsoProfile>, manual: Bool) -> some View {
+        Picker("Body position", selection: selection) {
+            ForEach(TorsoProfile.allCases) { profile in
+                Text(manual && profile == .auto ? "Front" : profile.rawValue).tag(profile)
+            }
+        }
+        .pickerStyle(.segmented)
+        .accessibilityHint("Belly left and right refer to the side of the preview")
+    }
+
     private var torsoStatusLabel: String {
+        if camera.reshape.mode == .manual, camera.torsoTracking != .unavailable {
+            let profile = camera.reshape.manual.profile
+            return profile == .auto ? "Manual · Front" : "Manual · \(profile.rawValue)"
+        }
         switch camera.torsoTracking {
         case .off, .searching: return "Frame your shoulders and hips"
         case .tracking: return "Torso tracked"

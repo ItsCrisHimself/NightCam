@@ -149,9 +149,12 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     func setReshape(_ settings: TorsoReshapeSettings) {
         queue.async { [self] in
-            let wasEnabled = reshape.strength > 0
+            let wasTracking = reshape.isTracking
+            let changedMode = reshape.mode != settings.mode
             reshape = settings
-            if wasEnabled != (settings.strength > 0) { resetTorsoTracking() }
+            if changedMode || wasTracking != settings.isTracking || settings.strength == 0 && torsoTracking == .unavailable {
+                resetTorsoTracking()
+            }
         }
     }
 
@@ -226,15 +229,22 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             return
         }
         if mode == .longExposure, activity == .saving || exposure?.deadline != nil { return }
-        let trackedImage: CIImage
+        let reshapedImage: CIImage
         if mode != .longExposure, reshape.strength > 0 {
-            let (reshaped, status) = torsoTracker.process(pixels, image: source, settings: reshape)
-            torsoTracking = status
-            trackedImage = reshaped
+            switch reshape.mode {
+            case .manual:
+                let result = TorsoWarp.applyManual(to: source, settings: reshape)
+                torsoTracking = result == nil ? .unavailable : .off
+                reshapedImage = result ?? source
+            case .tracking:
+                let (result, status) = torsoTracker.process(pixels, image: source, settings: reshape)
+                torsoTracking = status
+                reshapedImage = result
+            }
         } else {
-            trackedImage = source
+            reshapedImage = source
         }
-        let image = filter.apply(to: trackedImage)
+        let image = filter.apply(to: reshapedImage)
         frames.store(image)
 
         guard timestamp.isNumeric else { return }
@@ -397,7 +407,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             let minimum = max(1, device.minAvailableVideoZoomFactor)
             let maximum = max(minimum, min(device.maxAvailableVideoZoomFactor, 15 * rawZoomAt1x))
             let clamped = min(max(rawZoom, minimum), maximum)
-            if reshape.strength > 0, abs(clamped - device.videoZoomFactor) > device.videoZoomFactor * 0.14 {
+            if reshape.isTracking, abs(clamped - device.videoZoomFactor) > device.videoZoomFactor * 0.14 {
                 resetTorsoTracking()
             }
             device.videoZoomFactor = clamped
@@ -419,7 +429,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         let renderer = context
         let captureFilter = filter
         let captureReshape = reshape
-        let reference = torsoTracker.captureReference
+        let reference = captureReshape.isTracking ? torsoTracker.captureReference : nil
         let capture = PhotoCapture { [weak self] result in
             guard let self = self else { return }
             self.queue.async { self.photoCapture = nil }
@@ -433,9 +443,14 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                     guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
                         throw CameraFailure.photoProcessing
                     }
-                    let reshaped = TorsoTracker.reshapePhoto(image, settings: captureReshape, reference: reference)
-                    let untracked = captureReshape.strength > 0 && reshaped == nil
-                    let message = untracked ? "Photo saved without reshape" : "Photo saved"
+                    let reshaped: CIImage?
+                    switch captureReshape.mode {
+                    case .manual: reshaped = TorsoWarp.applyManual(to: image, settings: captureReshape)
+                    case .tracking:
+                        reshaped = TorsoTracker.reshapePhoto(image, settings: captureReshape, reference: reference)
+                    }
+                    let unapplied = captureReshape.strength > 0 && reshaped == nil
+                    let message = unapplied ? "Photo saved without reshape" : "Photo saved"
                     if reshaped == nil, captureFilter == .original {
                         CaptureMedia.saveJPEG(data) { self.saved(message, error: $0) }
                     } else {
@@ -698,7 +713,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     private func resetTorsoTracking() {
         torsoTracker.reset()
-        torsoTracking = mode != .longExposure && reshape.strength > 0 ? .searching : .off
+        torsoTracking = mode != .longExposure && reshape.isTracking ? .searching : .off
     }
 
     private func saved(_ message: String, error: Error?) {
