@@ -81,12 +81,16 @@ enum CameraFailure: LocalizedError {
     }
 }
 
-extension CGRect {
-    static func cameraFit(imageSize: CGSize, viewSize: CGSize) -> CGRect {
+enum ViewfinderFraming: Equatable {
+    case fill, fit
+
+    func imageFrame(imageSize: CGSize, viewSize: CGSize) -> CGRect {
         guard imageSize.width > 0, imageSize.height > 0 else {
             return CGRect(origin: .zero, size: viewSize)
         }
-        let scale = min(viewSize.width / imageSize.width, viewSize.height / imageSize.height)
+        let horizontal = viewSize.width / imageSize.width
+        let vertical = viewSize.height / imageSize.height
+        let scale = self == .fill ? max(horizontal, vertical) : min(horizontal, vertical)
         let width = imageSize.width * scale
         let height = imageSize.height * scale
         return CGRect(x: (viewSize.width - width) / 2, y: (viewSize.height - height) / 2,

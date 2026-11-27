@@ -60,22 +60,27 @@ struct CameraView: View {
     @State private var pinchBase: CGFloat?
     @State private var focusPoint: CGPoint?
     @State private var focusToken = UUID()
+    @State private var framing = ViewfinderFraming.fill
+    @State private var viewOnly = false
+    @State private var showAdjustments = false
     @State private var showReshapeOptions = false
     @State private var manualDragCenter: CGPoint?
 
-    private let background = Color(red: 0.046, green: 0.054, blue: 0.065)
     private let panel = Color(red: 0.098, green: 0.111, blue: 0.129)
     private let accent = Color(red: 1, green: 0.77, blue: 0.39)
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            viewfinder
-                .padding(.horizontal, 12)
-            controls
-                .padding(.horizontal, 16)
+        ZStack {
+            viewfinder.ignoresSafeArea()
+            VStack(spacing: 6) {
+                header
+                if !viewOnly || camera.notice?.isError == true { viewfinderStatus }
+                Spacer(minLength: 0)
+                if !viewOnly { controls }
+            }
         }
-        .background(background.ignoresSafeArea())
+        .background(.black)
+        .persistentSystemOverlays(viewOnly ? .hidden : .automatic)
         .task(id: scenePhase) {
             switch scenePhase {
             case .active:
@@ -90,63 +95,61 @@ struct CameraView: View {
     }
 
     private var header: some View {
-        HStack {
-            HStack(spacing: 8) {
-                Image(systemName: "camera.aperture")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(accent)
-                    .accessibilityHidden(true)
-                Text("NightCam")
-                    .font(.system(size: 20, weight: .semibold))
+        HStack(spacing: 8) {
+            if !viewOnly {
+                Button {
+                    framing = framing == .fill ? .fit : .fill
+                    focusPoint = nil
+                } label: {
+                    Text(framing == .fill ? "Fit" : "Fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(minWidth: 54, minHeight: 44)
+                        .background(.black.opacity(0.62), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(framing == .fill ? "Fit full camera frame" : "Fill the screen")
             }
             Spacer()
-            let unavailable = camera.activity == .unavailable
             Button {
-                if unavailable { camera.retry() }
-                else { camera.engine.flip() }
+                focusPoint = nil
+                viewOnly.toggle()
             } label: {
-                Image(systemName: unavailable ? "arrow.clockwise" : "camera.rotate")
-                    .font(.system(size: 18, weight: .medium))
-                    .frame(width: 44, height: 44)
-                    .background(panel, in: Circle())
+                Label(viewOnly ? "Controls" : "View Only", systemImage: viewOnly ? "eye.slash" : "eye")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(.black.opacity(0.62), in: Capsule())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(unavailable ? "Retry camera" : "Switch camera")
-            .disabled(!camera.activity.canConfigure)
-            .opacity(camera.activity.canConfigure ? 1 : 0.45)
+            .accessibilityHint(viewOnly ? "Shows the camera controls" : "Hides the camera controls")
+            .disabled(!viewOnly && camera.activity != .ready)
         }
-        .padding(.horizontal, 19)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 14)
+        .padding(.top, 4)
     }
 
     private var viewfinder: some View {
         GeometryReader { geometry in
             ZStack {
                 Color.black
-                MetalPreview(device: camera.engine.metalDevice, frames: camera.engine.frames)
+                MetalPreview(device: camera.engine.metalDevice, frames: camera.engine.frames, framing: framing)
                     .accessibilityHidden(true)
                 Color.clear
                     .contentShape(Rectangle())
                     .gesture(SpatialTapGesture().onEnded { value in
                         placeFocus(at: value.location, in: geometry.size)
                     })
-                if let point = focusPoint {
+                if !viewOnly, let point = focusPoint {
                     RoundedRectangle(cornerRadius: 8)
                         .strokeBorder(accent, lineWidth: 1.5)
                         .frame(width: 56, height: 56)
                         .position(point)
                         .allowsHitTesting(false)
                 }
-                if canEditEffects, camera.mode != .longExposure, camera.reshape.mode == .manual,
-                   camera.reshape.strength > 0 || showReshapeOptions {
+                if !viewOnly, canEditEffects, camera.mode != .longExposure, camera.reshape.mode == .manual,
+                   camera.reshape.strength > 0 || showAdjustments && showReshapeOptions {
                     manualGuide(in: geometry.size)
                 }
-                VStack {
-                    viewfinderStatus
-                    Spacer(minLength: 0)
-                    if !camera.info.front, !camera.info.lenses.isEmpty { lensControls }
-                }
-                .padding(12)
             }
             .coordinateSpace(name: "viewfinder")
             .simultaneousGesture(MagnificationGesture()
@@ -156,16 +159,11 @@ struct CameraView: View {
                 }
                 .onEnded { _ in pinchBase = nil })
         }
-        .frame(maxHeight: .infinity)
-        .clipShape(RoundedRectangle(cornerRadius: 20))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20).strokeBorder(.white.opacity(0.12))
-                .allowsHitTesting(false)
-        }
+        .clipped()
     }
 
     private func manualGuide(in viewSize: CGSize) -> some View {
-        let frame = CGRect.cameraFit(imageSize: camera.frameSize, viewSize: viewSize)
+        let frame = framing.imageFrame(imageSize: camera.frameSize, viewSize: viewSize)
         let guide = camera.reshape.manual.guide(in: frame)
         let center = CGPoint(x: guide.midX, y: guide.midY)
         return ZStack {
@@ -268,29 +266,91 @@ struct CameraView: View {
     }
 
     private var controls: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 5) {
+            if showAdjustments { adjustmentPanel }
+            if !camera.info.front, !camera.info.lenses.isEmpty { lensControls }
+            modeControls
+            shutterRow
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 3)
+        .background(alignment: .bottom) {
+            LinearGradient(colors: [.clear, .black.opacity(0.55), .black.opacity(0.88)],
+                           startPoint: .top, endPoint: .bottom)
+                .frame(height: 160)
+                .ignoresSafeArea(edges: .bottom)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var adjustmentPanel: some View {
+        VStack(spacing: 7) {
             effectsControls
             if camera.mode != .longExposure, showReshapeOptions { reshapeOptions }
             if camera.mode == .longExposure { exposureControls }
-            HStack(spacing: 3) {
-                ForEach(CameraMode.allCases) { mode in
-                    let selected = camera.mode == mode
-                    Button { camera.selectMode(mode) } label: {
-                        Text(mode.rawValue)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(selected ? accent : .secondary)
-                            .frame(maxWidth: .infinity, minHeight: 42)
-                            .background(selected ? panel : .clear, in: RoundedRectangle(cornerRadius: 10))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                    .disabled(!camera.activity.canConfigure)
+        }
+        .padding(9)
+        .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var modeControls: some View {
+        HStack(spacing: 3) {
+            ForEach(CameraMode.allCases) { mode in
+                let selected = camera.mode == mode
+                Button { camera.selectMode(mode) } label: {
+                    Text(mode.rawValue)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(selected ? accent : .white)
+                        .padding(.horizontal, 11)
+                        .frame(minHeight: 36)
+                        .background(selected ? panel : .clear, in: Capsule())
                 }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .disabled(!camera.activity.canConfigure)
+            }
+        }
+        .padding(3)
+        .background(.black.opacity(0.62), in: Capsule())
+    }
+
+    private var shutterRow: some View {
+        ZStack {
+            HStack {
+                Button { showAdjustments.toggle() } label: {
+                    Label("Adjust", systemImage: "slider.horizontal.3")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(showAdjustments ? accent : .white)
+                        .padding(.horizontal, 11)
+                        .frame(minHeight: 44)
+                        .background(.black.opacity(0.65), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint(showAdjustments ? "Closes camera adjustments" : "Opens camera adjustments")
+                .disabled(!canEditEffects)
+                Spacer()
+                switchCameraButton
             }
             shutter
         }
-        .padding(.top, 10)
-        .padding(.bottom, 4)
+        .padding(.horizontal, 8)
+    }
+
+    private var switchCameraButton: some View {
+        let unavailable = camera.activity == .unavailable
+        return Button {
+            if unavailable { camera.retry() }
+            else { camera.engine.flip() }
+        } label: {
+            Image(systemName: unavailable ? "arrow.clockwise" : "camera.rotate")
+                .font(.system(size: 18, weight: .medium))
+                .frame(width: 44, height: 44)
+                .background(.black.opacity(0.65), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(unavailable ? "Retry camera" : "Switch camera")
+        .disabled(!camera.activity.canConfigure)
+        .opacity(camera.activity.canConfigure ? 1 : 0.45)
     }
 
     private var exposureControls: some View {
@@ -525,7 +585,7 @@ struct CameraView: View {
     private func placeFocus(at point: CGPoint, in size: CGSize) {
         guard camera.activity == .ready || camera.activity == .recording else { return }
         if camera.mode == .longExposure, camera.exposure.farFocus, camera.info.supportsFarFocus { return }
-        guard CGRect.cameraFit(imageSize: camera.frameSize, viewSize: size).contains(point) else { return }
+        guard framing.imageFrame(imageSize: camera.frameSize, viewSize: size).contains(point) else { return }
         camera.engine.focus(at: imagePoint(at: point, in: size))
         focusPoint = point
         let token = UUID()
@@ -536,9 +596,9 @@ struct CameraView: View {
     }
 
     private func imagePoint(at point: CGPoint, in size: CGSize) -> CGPoint {
-        let fit = CGRect.cameraFit(imageSize: camera.frameSize, viewSize: size)
-        guard fit.width > 0, fit.height > 0 else { return CGPoint(x: 0.5, y: 0.5) }
-        return CGPoint(x: min(1, max(0, (point.x - fit.minX) / fit.width)),
-                       y: min(1, max(0, (point.y - fit.minY) / fit.height)))
+        let frame = framing.imageFrame(imageSize: camera.frameSize, viewSize: size)
+        guard frame.width > 0, frame.height > 0 else { return CGPoint(x: 0.5, y: 0.5) }
+        return CGPoint(x: min(1, max(0, (point.x - frame.minX) / frame.width)),
+                       y: min(1, max(0, (point.y - frame.minY) / frame.height)))
     }
 }

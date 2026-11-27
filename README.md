@@ -2,9 +2,11 @@
 
 Offline camera for iOS 16 or later. Capture filtered photos, record 1080p video with sound, or stack a long exposure and save it to Photos.
 
+The preview fills the screen by default. Tap **View Only** to hide the camera controls and **Controls** to bring them back. **Fit** shows the full camera frame, including the edges cropped by **Fill**. Tap **Adjust** for filters, reshaping, and long-exposure settings.
+
 ## Waist & Belly
 
-In Photo or Video, raise **Waist & Belly** and drag the target onto your waist. **Manual** holds the area in place. Open the sliders icon to adjust **Width** and **Height**. Choose **Front** for an even effect or **Belly left** or **Belly right** for a side view based on the preview. Anything inside the manual area can move, including a hand or the background. The guide is visible only in the viewfinder.
+In Photo or Video, tap **Adjust**, raise **Waist & Belly**, and drag the target onto your waist. **Manual** holds the area in place. Open the sliders icon to adjust **Width** and **Height**. Choose **Front** for an even effect or **Belly left** or **Belly right** for a side view based on the preview. Anything inside the manual area can move, including a hand or the background. The guide is visible only in the viewfinder.
 
 Choose **Auto** in the same menu to follow a torso with on-device Apple Vision. Frame your shoulders and hips for Auto. Both modes apply to the live preview and saved media. Set strength to **Off** to turn the effect off.
 

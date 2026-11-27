@@ -22,8 +22,9 @@ final class PreviewFrames {
 struct MetalPreview: UIViewRepresentable {
     let device: MTLDevice?
     let frames: PreviewFrames
+    let framing: ViewfinderFraming
 
-    func makeCoordinator() -> Renderer { Renderer(device: device, frames: frames) }
+    func makeCoordinator() -> Renderer { Renderer(device: device, frames: frames, framing: framing) }
 
     func makeUIView(context: Context) -> MTKView {
         let view = MTKView(frame: .zero, device: device)
@@ -35,9 +36,10 @@ struct MetalPreview: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ view: MTKView, context: Context) {}
+    func updateUIView(_ view: MTKView, context: Context) { context.coordinator.framing = framing }
 
     final class Renderer: NSObject, MTKViewDelegate {
+        var framing: ViewfinderFraming
         private let queue: MTLCommandQueue?
         private let context: CIContext?
         private let frames: PreviewFrames
@@ -45,11 +47,13 @@ struct MetalPreview: UIViewRepresentable {
         private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
         private var displayedImage: CIImage?
         private var displayedSize: CGSize = .zero
+        private var displayedFraming: ViewfinderFraming?
 
-        init(device: MTLDevice?, frames: PreviewFrames) {
+        init(device: MTLDevice?, frames: PreviewFrames, framing: ViewfinderFraming) {
             queue = device?.makeCommandQueue()
             context = device.map { CIContext(mtlDevice: $0, options: [.cacheIntermediates: false]) }
             self.frames = frames
+            self.framing = framing
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -57,8 +61,9 @@ struct MetalPreview: UIViewRepresentable {
         func draw(in view: MTKView) {
             let image = frames.current()
             let size = view.drawableSize
+            let framing = self.framing
             guard size.width > 0, size.height > 0,
-                  image !== displayedImage || size != displayedSize,
+                  image !== displayedImage || size != displayedSize || framing != displayedFraming,
                   let queue = queue, let context = context, let colorSpace = colorSpace,
                   available.wait(timeout: .now()) == .success else { return }
             guard let drawable = view.currentDrawable, let buffer = queue.makeCommandBuffer() else {
@@ -69,11 +74,11 @@ struct MetalPreview: UIViewRepresentable {
             let bounds = CGRect(origin: .zero, size: size)
             let black = CIImage(color: .black).cropped(to: bounds)
             if let image = image {
-                let fit = CGRect.cameraFit(imageSize: image.extent.size, viewSize: size)
-                let scale = fit.width / image.extent.width
+                let frame = framing.imageFrame(imageSize: image.extent.size, viewSize: size)
+                let scale = frame.width / image.extent.width
                 let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
-                                                  tx: fit.minX - image.extent.minX * scale,
-                                                  ty: fit.minY - image.extent.minY * scale)
+                                                  tx: frame.minX - image.extent.minX * scale,
+                                                  ty: frame.minY - image.extent.minY * scale)
                 let preview = image.transformed(by: transform).composited(over: black)
                 context.render(preview, to: drawable.texture,
                                commandBuffer: buffer, bounds: bounds, colorSpace: colorSpace)
@@ -83,6 +88,7 @@ struct MetalPreview: UIViewRepresentable {
             }
             displayedImage = image
             displayedSize = size
+            displayedFraming = framing
             buffer.addCompletedHandler { [available, image] _ in
                 withExtendedLifetime(image) {
                     _ = available.signal()
