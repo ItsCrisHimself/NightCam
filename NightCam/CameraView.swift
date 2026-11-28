@@ -12,6 +12,7 @@ final class CameraModel: ObservableObject {
     @Published private(set) var activity = CameraActivity.configuring
     @Published private(set) var info = CameraInfo()
     @Published private(set) var frameSize = CGSize(width: 3, height: 4)
+    @Published private(set) var depthReading = LidarReading.waiting
     @Published private(set) var notice: Notice?
     @Published private(set) var torsoTracking = TorsoTrackingStatus.off
     @Published var look = CameraLook() {
@@ -23,6 +24,9 @@ final class CameraModel: ObservableObject {
     @Published var exposure = LongExposureSettings() {
         didSet { engine.setExposureSettings(exposure) }
     }
+    @Published var lidar = LidarSettings() {
+        didSet { engine.setLidar(lidar) }
+    }
 
     init() {
         engine.onEvent = { [weak self] event in
@@ -31,6 +35,7 @@ final class CameraModel: ObservableObject {
             case let .activity(activity): self.activity = activity
             case let .camera(info): self.info = info
             case let .frameSize(size): self.frameSize = size
+            case let .depthReading(reading): self.depthReading = reading
             case let .torsoTracking(status): self.torsoTracking = status
             case let .notice(message, isError): self.notice = Notice(message: message, isError: isError)
             }
@@ -40,6 +45,7 @@ final class CameraModel: ObservableObject {
     func selectMode(_ mode: CameraMode) {
         guard mode != self.mode, activity.canConfigure else { return }
         self.mode = mode
+        if mode == .lidar { depthReading = .waiting }
         notice = nil
         engine.changeMode(mode)
     }
@@ -76,6 +82,7 @@ struct CameraView: View {
             VStack(spacing: 6) {
                 header
                 if !viewOnly || camera.notice?.isError == true { viewfinderStatus }
+                if !viewOnly, camera.mode == .lidar, canEditEffects { depthReadout }
                 if let alignmentHint = alignmentHint {
                     Text(alignmentHint)
                         .font(.footnote.weight(.semibold))
@@ -159,6 +166,14 @@ struct CameraView: View {
                 if showsManualGuide {
                     manualGuide(in: geometry.size)
                 }
+                if !viewOnly, camera.mode == .lidar, canEditEffects {
+                    Image(systemName: "scope")
+                        .font(.system(size: 22, weight: .medium))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black, radius: 3)
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
+                }
             }
             .coordinateSpace(name: "viewfinder")
             .simultaneousGesture(MagnificationGesture()
@@ -172,7 +187,7 @@ struct CameraView: View {
     }
 
     private var showsManualGuide: Bool {
-        !viewOnly && canEditEffects && camera.mode != .longExposure && camera.reshape.mode == .manual
+        !viewOnly && canEditEffects && camera.mode.supportsReshape && camera.reshape.mode == .manual
             && (camera.reshape.strength > 0 || showAdjustments && showReshapeOptions)
     }
 
@@ -182,7 +197,7 @@ struct CameraView: View {
                 ? "Line up both sides of your waist with the yellow marks"
                 : "Center your waist and line up your belly edge with the yellow mark"
         }
-        if !viewOnly, canEditEffects, camera.mode != .longExposure, camera.reshape.isTracking,
+        if !viewOnly, canEditEffects, camera.mode.supportsReshape, camera.reshape.isTracking,
            camera.torsoTracking == .searching {
             return "Keep your shoulders and hips in the preview"
         }
@@ -322,7 +337,8 @@ struct CameraView: View {
     private var controls: some View {
         VStack(spacing: 5) {
             if showAdjustments { adjustmentPanel }
-            if !camera.info.front, !camera.info.lenses.isEmpty { lensControls }
+            if camera.mode == .lidar, canEditEffects { depthLegend }
+            if camera.mode != .lidar, !camera.info.front, !camera.info.lenses.isEmpty { lensControls }
             modeControls
             shutterRow
         }
@@ -339,13 +355,76 @@ struct CameraView: View {
 
     private var adjustmentPanel: some View {
         VStack(spacing: 7) {
-            effectsControls
-            if showLookOptions { lookOptions }
-            if camera.mode != .longExposure, showReshapeOptions { reshapeOptions }
-            if camera.mode == .longExposure { exposureControls }
+            if camera.mode == .lidar {
+                lidarControls
+            } else {
+                effectsControls
+                if showLookOptions { lookOptions }
+                if camera.mode.supportsReshape, showReshapeOptions { reshapeOptions }
+                if camera.mode == .longExposure { exposureControls }
+            }
         }
         .padding(9)
         .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var depthReadout: some View {
+        Text(depthReadoutText)
+            .font(.subheadline.weight(.semibold))
+            .monospacedDigit()
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(.black.opacity(0.72), in: Capsule())
+            .accessibilityLabel("Center distance")
+            .accessibilityValue(depthReadoutText)
+    }
+
+    private var depthReadoutText: String {
+        switch camera.depthReading {
+        case .waiting: return "Waiting for LiDAR"
+        case .noReturn: return "No depth at center"
+        case let .distance(meters):
+            return "≈ \(meters.formatted(.number.precision(.fractionLength(1)))) m"
+        }
+    }
+
+    private var depthLegend: some View {
+        HStack(spacing: 8) {
+            Text("Near")
+            LinearGradient(colors: [Color(red: 1, green: 0.62, blue: 0.18),
+                                    Color(red: 0.15, green: 0.88, blue: 0.76),
+                                    Color(red: 0.35, green: 0.46, blue: 1)],
+                           startPoint: .leading, endPoint: .trailing)
+                .frame(width: 92, height: 5)
+                .clipShape(Capsule())
+            Text("\(camera.lidar.range) m")
+        }
+        .font(.caption.monospacedDigit())
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.black.opacity(0.69), in: Capsule())
+        .accessibilityLabel("Depth colors, near to \(camera.lidar.range) meters")
+    }
+
+    private var lidarControls: some View {
+        VStack(spacing: 6) {
+            Picker("LiDAR view", selection: $camera.lidar.display) {
+                ForEach(LidarDisplay.allCases) { display in Text(display.rawValue).tag(display) }
+            }
+            .pickerStyle(.segmented)
+            HStack(spacing: 10) {
+                Text("Color range").font(.subheadline.weight(.medium))
+                Picker("Depth color range", selection: $camera.lidar.range) {
+                    ForEach(LidarSettings.ranges, id: \.self) { range in Text("\(range) m").tag(range) }
+                }
+                .pickerStyle(.segmented)
+            }
+            Toggle("Smooth depth", isOn: $camera.lidar.smooth)
+                .font(.subheadline.weight(.medium))
+                .tint(accent)
+                .disabled(camera.activity != .ready)
+        }
+        .disabled(!canEditEffects)
     }
 
     private var modeControls: some View {
@@ -384,7 +463,7 @@ struct CameraView: View {
                 .accessibilityHint(showAdjustments ? "Closes camera adjustments" : "Opens camera adjustments")
                 .disabled(!canEditEffects)
                 Spacer()
-                switchCameraButton
+                if camera.mode != .lidar || camera.activity == .unavailable { switchCameraButton }
             }
             shutter
         }
@@ -487,8 +566,8 @@ struct CameraView: View {
                 }
                 .accessibilityHint(showLookOptions ? "Hides filter sliders" : "Shows filter sliders")
             }
-            .frame(maxWidth: camera.mode == .longExposure ? .infinity : 158)
-            if camera.mode != .longExposure { reshapeControls }
+            .frame(maxWidth: camera.mode.supportsReshape ? 158 : .infinity)
+            if camera.mode.supportsReshape { reshapeControls }
         }
         .buttonStyle(.plain)
         .disabled(!canEditEffects)
@@ -689,7 +768,7 @@ struct CameraView: View {
     }
 
     private var captureButton: some View {
-        let video = camera.mode == .video
+        let video = camera.mode.recordsVideo
         let long = camera.mode == .longExposure
         let stopping = camera.activity == .recording || camera.activity == .startingVideo
         return Button { camera.engine.shutter() } label: {
@@ -706,7 +785,16 @@ struct CameraView: View {
         .buttonStyle(.plain)
         .disabled(camera.activity != .ready && !stopping)
         .opacity(camera.activity == .ready || stopping ? 1 : 0.5)
-        .accessibilityLabel(stopping ? "Stop recording" : video ? "Record video" : long ? "Start long exposure" : "Take photo")
+        .accessibilityLabel(stopping ? "Stop recording" : captureLabel)
+    }
+
+    private var captureLabel: String {
+        switch camera.mode {
+        case .photo: return "Take photo"
+        case .video: return "Record video"
+        case .lidar: return "Record LiDAR video"
+        case .longExposure: return "Start long exposure"
+        }
     }
 
     private func placeFocus(at point: CGPoint, in size: CGSize) {

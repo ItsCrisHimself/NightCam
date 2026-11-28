@@ -3,7 +3,7 @@ import CoreImage
 import Metal
 
 final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
-                          AVCaptureAudioDataOutputSampleBufferDelegate {
+                          AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureDataOutputSynchronizerDelegate {
     let metalDevice = MTLCreateSystemDefaultDevice()
     let frames = PreviewFrames()
     var onEvent: ((CameraEvent) -> Void)?
@@ -14,6 +14,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private let videoOutput = AVCaptureVideoDataOutput()
     private let photoOutput = AVCapturePhotoOutput()
     private let audioOutput = AVCaptureAudioDataOutput()
+    private let depthOutput = AVCaptureDepthDataOutput()
     private lazy var context = metalDevice.map { CIContext(mtlDevice: $0, options: [.cacheIntermediates: false]) }
         ?? CIContext(options: [.cacheIntermediates: false])
 
@@ -35,6 +36,13 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var photoCapture: PhotoCapture?
     private var recording: VideoRecorder?
     private var audioSettings: [String: Any]?
+    private var depthSynchronizer: AVCaptureDataOutputSynchronizer?
+    private var lidar = LidarSettings()
+    private var lastDepthFrame = 0.0
+    private var nextDepthReading = 0.0
+    private var depthReading = LidarReading.waiting {
+        didSet { if depthReading != oldValue { emit(.depthReading(depthReading)) } }
+    }
     private var startTicket: UUID?
     private var look = CameraLook()
     private var reshape = TorsoReshapeSettings()
@@ -91,6 +99,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 if activity.isExposing { endExposure(save: false) }
                 if session.isRunning { session.stopRunning() }
                 frames.store(nil)
+                resetDepthReading()
                 resetTorsoTracking()
                 if activity == .ready { activity = .unavailable }
             }
@@ -108,7 +117,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     func flip() {
         queue.async { [self] in
-            guard activity == .ready else { return }
+            guard activity == .ready, mode != .lidar else { return }
             wantsFront.toggle()
             do { try configure() }
             catch {
@@ -120,7 +129,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     func selectLens(_ lens: CameraLens) {
         queue.async { [self] in
-            guard activity == .ready, !wantsFront, backCameras[lens] != nil else { return }
+            guard activity == .ready, mode != .lidar, !wantsFront, backCameras[lens] != nil else { return }
             let previous = backLens
             backLens = lens
             if input?.device.isVirtualDevice == true || previous == lens {
@@ -138,13 +147,22 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     func zoom(_ value: CGFloat) {
         queue.async { [self] in
-            guard activity == .ready || activity == .recording else { return }
+            guard mode != .lidar, activity == .ready || activity == .recording else { return }
             applyZoom(value)
         }
     }
 
     func setLook(_ look: CameraLook) {
         queue.async { [self] in self.look = look }
+    }
+
+    func setLidar(_ settings: LidarSettings) {
+        queue.async { [self] in
+            if mode == .lidar, lidar.smooth != settings.smooth, depthSynchronizer != nil {
+                depthOutput.isFilteringEnabled = settings.smooth
+            }
+            lidar = settings
+        }
     }
 
     func setReshape(_ settings: TorsoReshapeSettings) {
@@ -172,7 +190,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             if mode == .longExposure, exposureSettings.farFocus, device.isLockingFocusWithCustomLensPositionSupported {
                 return
             }
-            let sensorPoint = CGPoint(x: point.y, y: wantsFront ? point.x : 1 - point.x)
+            let front = mode != .lidar && wantsFront
+            let sensorPoint = CGPoint(x: point.y, y: front ? point.x : 1 - point.x)
             do {
                 try device.lockForConfiguration()
                 defer { device.unlockForConfiguration() }
@@ -200,7 +219,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 CaptureMedia.authorize { [weak self] allowed in
                     self?.queue.async { [weak self] in self?.takePhoto(authorized: allowed) }
                 }
-            case .video:
+            case .video, .lidar:
                 requestVideoStart()
             case .longExposure:
                 requestExposure()
@@ -216,12 +235,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             catch { failVideo(error) }
             return
         }
-        guard let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        guard mode != .lidar, let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let source = CIImage(cvPixelBuffer: pixels)
-        if frameSize != source.extent.size {
-            frameSize = source.extent.size
-            emit(.frameSize(frameSize))
-        }
+        updateFrameSize(source.extent.size)
         let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         if let run = exposure, let adjustedTime = run.adjustedTime, timestamp.isNumeric,
            !adjustedTime.isNumeric || timestamp >= adjustedTime {
@@ -244,7 +260,50 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         } else {
             reshapedImage = source
         }
-        let image = look.apply(to: reshapedImage)
+        publishFrame(look.apply(to: reshapedImage), timestamp: timestamp)
+    }
+
+    func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
+                                didOutput synchronizedDataCollection: AVCaptureSynchronizedDataCollection) {
+        guard mode == .lidar, synchronizer === depthSynchronizer, foreground, session.isRunning,
+              !session.isInterrupted else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let video = synchronizedDataCollection.synchronizedData(for: videoOutput) as? AVCaptureSynchronizedSampleBufferData,
+              let depth = synchronizedDataCollection.synchronizedData(for: depthOutput) as? AVCaptureSynchronizedDepthData,
+              !video.sampleBufferWasDropped, !depth.depthDataWasDropped,
+              let pixels = CMSampleBufferGetImageBuffer(video.sampleBuffer) else {
+            if now - lastDepthFrame > 0.6 { depthReading = .waiting }
+            return
+        }
+        let source = CIImage(cvPixelBuffer: pixels)
+        let portrait = source.extent.width > source.extent.height ? source.oriented(.right) : source
+        let bounds = portrait.extent
+        let cameraImage = portrait.transformed(by: CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
+        let readsDistance = now >= nextDepthReading
+        guard let rendered = LidarRenderer.render(depth.depthData, video: cameraImage, settings: lidar,
+                                                   readsDistance: readsDistance) else { return }
+        lastDepthFrame = now
+        if readsDistance {
+            nextDepthReading = now + 0.18
+            depthReading = rendered.reading
+        }
+        updateFrameSize(cameraImage.extent.size)
+        publishFrame(rendered.image, timestamp: CMSampleBufferGetPresentationTimeStamp(video.sampleBuffer))
+    }
+
+    private func updateFrameSize(_ size: CGSize) {
+        guard frameSize != size else { return }
+        frameSize = size
+        emit(.frameSize(size))
+    }
+
+    private func resetDepthReading() {
+        lastDepthFrame = 0
+        nextDepthReading = 0
+        depthReading = .waiting
+    }
+
+    private func publishFrame(_ image: CIImage, timestamp: CMTime) {
         frames.store(image)
 
         guard timestamp.isNumeric else { return }
@@ -297,8 +356,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private func configure() throws {
         activity = .configuring
         if session.isRunning { session.stopRunning() }
+        input = nil
         frames.store(nil)
         frameSize = .zero
+        resetDepthReading()
         resetTorsoTracking()
         audioSettings = nil
         backCameras = [
@@ -307,11 +368,25 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             .telephoto: AVCaptureDevice.default(.builtInTelephotoCamera, for: .video, position: .back)
         ].compactMapValues { $0 }
 
+        guard metalDevice != nil else { throw CameraFailure.cameraUnavailable }
+        if mode == .lidar {
+            guard let device = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back) else {
+                throw CameraFailure.lidarUnavailable
+            }
+            guard LidarRenderer.isAvailable else { throw CameraFailure.lidarProcessing }
+            try installCaptureDevices(device)
+            session.startRunning()
+            guard session.isRunning else { throw CameraFailure.lidarUnavailable }
+            emit(.camera(CameraInfo()))
+            activity = .ready
+            return
+        }
+
         // Use physical lenses for manual exposure and focus. The virtual camera chooses its own lens.
         let triple = mode == .longExposure ? nil : AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back)
         let back = triple ?? backCameras[backLens] ?? backCameras[.wide]
         let front = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
-        guard metalDevice != nil, let device = wantsFront ? front : back else {
+        guard let device = wantsFront ? front : back else {
             throw CameraFailure.cameraUnavailable
         }
 
@@ -336,6 +411,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
 
     private func installCaptureDevices(_ device: AVCaptureDevice) throws {
+        depthSynchronizer?.setDelegate(nil, queue: nil)
+        depthSynchronizer = nil
         session.beginConfiguration()
         defer { session.commitConfiguration() }
         for existing in session.inputs { session.removeInput(existing) }
@@ -351,30 +428,44 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         case .photo: preferredPreset = .photo
         case .video: preferredPreset = .hd1920x1080
         case .longExposure: preferredPreset = .hd4K3840x2160
+        case .lidar: preferredPreset = .inputPriority
         }
         if session.canSetSessionPreset(preferredPreset) {
             session.sessionPreset = preferredPreset
-        } else if session.canSetSessionPreset(.high) {
+        } else if mode != .lidar, session.canSetSessionPreset(.high) {
             session.sessionPreset = .high
         } else {
             throw CameraFailure.cameraUnavailable
         }
+        if mode == .lidar { try LidarFormats.configure(device) }
         guard session.canAddOutput(videoOutput) else { throw CameraFailure.cameraUnavailable }
         session.addOutput(videoOutput)
         videoOutput.automaticallyConfiguresOutputBufferDimensions = false
         videoOutput.deliversPreviewSizedOutputBuffers = mode == .photo
-        videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
-        orient(videoOutput.connection(with: .video))
+        videoOutput.videoSettings = mode == .lidar ? [:] : [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        orient(videoOutput.connection(with: .video), mirrored: mode != .lidar && wantsFront)
 
         if mode == .photo {
             guard session.canAddOutput(photoOutput) else { throw CameraFailure.cameraUnavailable }
             session.addOutput(photoOutput)
-            orient(photoOutput.connection(with: .video))
+            orient(photoOutput.connection(with: .video), mirrored: wantsFront)
+        }
+        if mode == .lidar {
+            guard session.canAddOutput(depthOutput) else { throw CameraFailure.lidarUnavailable }
+            session.addOutput(depthOutput)
+            depthOutput.isFilteringEnabled = lidar.smooth
+            depthOutput.alwaysDiscardsLateDepthData = true
+            orient(depthOutput.connection(with: .depthData), mirrored: false)
+            let synchronizer = AVCaptureDataOutputSynchronizer(dataOutputs: [depthOutput, videoOutput])
+            synchronizer.setDelegate(self, queue: queue)
+            depthSynchronizer = synchronizer
+        } else {
+            videoOutput.setSampleBufferDelegate(self, queue: queue)
         }
         input = cameraInput
     }
 
-    private func orient(_ connection: AVCaptureConnection?) {
+    private func orient(_ connection: AVCaptureConnection?, mirrored: Bool) {
         guard let connection = connection else { return }
         if #available(iOS 17.0, *) {
             if connection.isVideoRotationAngleSupported(90) { connection.videoRotationAngle = 90 }
@@ -383,7 +474,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
         if connection.isVideoMirroringSupported {
             connection.automaticallyAdjustsVideoMirroring = false
-            connection.isVideoMirrored = wantsFront
+            connection.isVideoMirrored = mirrored
         }
     }
 
@@ -499,7 +590,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             audioSettings = settings
             queue.asyncAfter(deadline: .now() + 5) { [weak self] in
                 guard let self = self, self.startTicket == ticket else { return }
-                self.failVideo(CameraFailure.videoSetup)
+                self.failVideo(self.mode == .lidar ? CameraFailure.lidarNoFrames : CameraFailure.videoSetup)
             }
         } catch { failVideo(error) }
     }
@@ -531,6 +622,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     private func stopVideo() {
         guard let recorder = recording else { return }
+        let message = mode == .lidar ? "LiDAR video saved" : "Video saved"
         recording = nil
         audioSettings = nil
         activity = .saving
@@ -538,8 +630,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         recorder.finish { [weak self] result in
             switch result {
             case let .success(url):
-                CaptureMedia.save(url, type: .video) { self?.saved("Video saved", error: $0) }
-            case let .failure(error): self?.saved("Video saved", error: error)
+                CaptureMedia.save(url, type: .video) { self?.saved(message, error: $0) }
+            case let .failure(error): self?.saved(message, error: error)
             }
         }
     }
@@ -706,6 +798,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         if activity == .startingVideo { cancelVideoStart() }
         if activity.isExposing { endExposure(save: false) }
         frames.store(nil)
+        resetDepthReading()
         resetTorsoTracking()
         if activity == .ready { activity = .unavailable }
         if foreground { emit(.notice("Camera interrupted", isError: true)) }

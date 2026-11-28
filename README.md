@@ -4,6 +4,12 @@ Offline camera for iOS 16 or later. Capture filtered photos, record 1080p video 
 
 The preview fills the screen by default. Tap **View Only** to hide the camera controls and **Controls** to bring them back. **Fit** shows the full camera frame, including the edges cropped by **Fill**. Tap **Adjust** for filters, reshaping, and long-exposure settings.
 
+## LiDAR
+
+Switch to **LiDAR** for a live rear depth view on a supported iPhone. In **Adjust**, choose **Depth** for a color-coded depth map or **Overlay** to blend it with camera detail. **Color range** changes the visualization scale. **Smooth depth** reduces flicker by letting the system interpolate readings. The crosshair shows an approximate center distance when the sensor has a return. Tap the red button to record the active view with sound and save the video to Photos.
+
+The display covers up to about 5 m in favorable conditions. Missing or out-of-range depth stays dark in **Depth** and uncolored in **Overlay**. Move closer and sweep across large objects in sections. This mode records the depth visualization as a video.
+
 ## Filters
 
 Open **Adjust** and choose **Anime**, **Anime Negative**, **Neon Ink**, **Soft Portrait**, or a classic preset. Tap **Tune** to set the filter strength, saturation, contrast, warmth, and exposure. Tuning also works with **Original**. The live preview shows the look applied to saved photos and video.

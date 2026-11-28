@@ -3,9 +3,12 @@ import SwiftUI
 enum CameraMode: String, CaseIterable, Identifiable {
     case photo = "Photo"
     case video = "Video"
+    case lidar = "LiDAR"
     case longExposure = "Long Exposure"
 
     var id: Self { self }
+    var recordsVideo: Bool { self == .video || self == .lidar }
+    var supportsReshape: Bool { self == .photo || self == .video }
 }
 
 enum CameraLens: CGFloat, CaseIterable, Identifiable {
@@ -49,6 +52,7 @@ enum CameraEvent {
     case activity(CameraActivity)
     case camera(CameraInfo)
     case frameSize(CGSize)
+    case depthReading(LidarReading)
     case torsoTracking(TorsoTrackingStatus)
     case notice(String, isError: Bool)
 }
@@ -61,6 +65,7 @@ enum CameraFailure: LocalizedError {
     case cameraUnavailable, cameraPermission, microphonePermission, microphoneUnavailable
     case photoPermission, photoProcessing, videoSetup, videoWriting, emptyVideo, saveFailed
     case exposureUnavailable, exposureNoFrames, exposureProcessing
+    case lidarUnavailable, lidarProcessing, lidarNoFrames
 
     var errorDescription: String? {
         switch self {
@@ -77,6 +82,9 @@ enum CameraFailure: LocalizedError {
         case .exposureUnavailable: return "Manual exposure is unavailable on this camera. Try the 1× rear camera."
         case .exposureNoFrames: return "The camera didn't deliver a long-exposure frame. Try again."
         case .exposureProcessing: return "NightCam couldn't process the exposure stack."
+        case .lidarUnavailable: return "This camera doesn't support rear LiDAR capture."
+        case .lidarProcessing: return "NightCam couldn't render the LiDAR view."
+        case .lidarNoFrames: return "NightCam hasn't received a LiDAR frame yet."
         }
     }
 }
