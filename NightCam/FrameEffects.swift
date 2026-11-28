@@ -2,6 +2,12 @@ import CoreImage
 
 enum CameraFilter: String, CaseIterable, Identifiable {
     case original = "Original"
+    case nightCity = "Night City"
+    case blacklight = "Blacklight"
+    case infraredFilm = "Infrared Film"
+    case risograph = "Risograph"
+    case hologram = "Hologram"
+    case dreamglass = "Dreamglass"
     case anime = "Anime"
     case animeNegative = "Anime Negative"
     case neonInk = "Neon Ink"
@@ -19,11 +25,27 @@ enum CameraFilter: String, CaseIterable, Identifiable {
     case instant = "Instant"
 
     var id: Self { self }
+    static let studio: [Self] = [.nightCity, .blacklight, .infraredFilm, .risograph, .hologram, .dreamglass]
     static let creative: [Self] = [.anime, .animeNegative, .neonInk, .softPortrait]
-    static let classic = allCases.filter { $0 != .original && !creative.contains($0) }
+    static let classic = allCases.filter { $0 != .original && !studio.contains($0) && !creative.contains($0) }
 
-    func apply(to image: CIImage) -> CIImage {
+    var studioStyle: StudioStyle? {
         switch self {
+        case .nightCity: return .nightCity
+        case .blacklight: return .blacklight
+        case .infraredFilm: return .infraredFilm
+        case .risograph: return .risograph
+        case .hologram: return .hologram
+        case .dreamglass: return .dreamglass
+        default: return nil
+        }
+    }
+
+    func apply(to image: CIImage, effect: StudioTuning) -> CIImage {
+        switch self {
+        case .nightCity, .blacklight, .infraredFilm, .risograph, .hologram, .dreamglass:
+            guard let style = studioStyle else { return image }
+            return StudioLooks.apply(style, to: image, tuning: effect)
         case .original: return image
         case .anime: return CreativeLooks.illustrate(image, negative: false)
         case .animeNegative: return CreativeLooks.illustrate(image, negative: true)
@@ -89,6 +111,17 @@ struct LookTuning {
 struct CameraLook {
     var filter = CameraFilter.original
     var tuning = LookTuning()
+    private var studioTuning = [StudioStyle: StudioTuning]()
+
+    var effectTuning: StudioTuning {
+        get {
+            guard let style = filter.studioStyle else { return StudioTuning() }
+            return studioTuning[style] ?? StudioTuning()
+        }
+        set {
+            if let style = filter.studioStyle { studioTuning[style] = newValue }
+        }
+    }
 
     var isNeutral: Bool {
         (filter == .original || tuning.intensity == 0) && !tuning.hasColorAdjustment
@@ -98,7 +131,7 @@ struct CameraLook {
         let extent = image.extent
         var output = image
         if filter != .original, tuning.intensity > 0 {
-            let styled = filter.apply(to: image).cropped(to: extent)
+            let styled = filter.apply(to: image, effect: effectTuning).cropped(to: extent)
             output = tuning.intensity == 1 ? styled : image.applyingFilter("CIDissolveTransition", parameters: [
                 kCIInputTargetImageKey: styled, kCIInputTimeKey: tuning.intensity
             ])

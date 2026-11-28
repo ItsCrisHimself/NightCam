@@ -14,6 +14,8 @@ The display covers up to about 5 m in favorable conditions. Missing or out-of-ra
 
 Open **Adjust** and choose **Anime**, **Anime Negative**, **Neon Ink**, **Soft Portrait**, or a classic preset. Tap **Tune** to set the filter strength, saturation, contrast, warmth, and exposure. Tuning also works with **Original**. The live preview shows the look applied to saved photos and video.
 
+The **Studio** presets add cinematic color and glow (**Night City**), fluorescent color (**Blacklight**), false-color foliage (**Infrared Film**), printed dots and grain (**Risograph**), RGB split and scan lines (**Hologram**), and tinted bloom (**Dreamglass**). Open **Tune → Effect** for the chosen preset’s controls. Each Studio preset keeps its own settings while NightCam is open.
+
 ## Waist & Belly
 
 In Photo or Video, tap **Adjust**, raise **Waist & Belly**, and drag the target onto your waist. **Manual** holds the area in place. In **Front**, align the sides of your waist with both yellow marks. In **Belly left** or **Belly right**, center your waist on the cross and line up your belly edge with the yellow mark. Use the sliders icon to adjust **Width** and **Height**. Anything inside the manual area can move, including a hand or the background. The guide appears in the viewfinder.

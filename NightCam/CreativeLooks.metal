@@ -61,3 +61,104 @@ static float4 lookOutput(float3 color, float alpha) {
     const float lift = complexion * luma * (1.0f - luma) * 0.095f;
     return lookOutput(mix(base, soft, blend) + lift, image.a);
 }
+
+[[stitchable]] float4 studioHighlights(coreimage::sample_t image, float threshold) {
+    const float3 color = displayColor(image);
+    const float high = max(color.r, max(color.g, color.b));
+    const float mask = smoothstep(threshold, 0.87f, high * 0.65f + lookedLuma(color) * 0.35f);
+    return float4(image.rgb * mask, image.a);
+}
+
+static float3 nightCityColor(float3 base, float3 halo, float amount, float palette, float detail) {
+    const float luma = lookedLuma(base);
+    const float tone = pow(luma, 1.04f + detail * 0.58f);
+    const float3 cool = mix(float3(0.07f, 0.31f, 0.55f), float3(0.24f, 0.13f, 0.55f), palette);
+    const float3 warm = mix(float3(1.0f, 0.63f, 0.25f), float3(1.0f, 0.25f, 0.60f), palette);
+    const float route = smoothstep(0.26f, 0.79f, luma + (base.r - base.b) * 0.24f);
+    const float3 grade = mix(cool, warm, route) * (0.29f + tone * 0.78f);
+    const float3 color = base * (0.38f + luma * 0.13f) + grade + halo * warm * amount * 0.70f;
+    return color / (1.0f + 0.19f * color);
+}
+
+static float3 blacklightColor(float3 base, float3 halo, float amount, float palette, float detail) {
+    const float luma = lookedLuma(base);
+    const float hi = max(base.r, max(base.g, base.b));
+    const float chroma = hi - min(base.r, min(base.g, base.b));
+    const float signal = max(chroma * 1.55f, luma * 0.98f);
+    const float charge = smoothstep(0.45f - detail * 0.26f, 0.89f - detail * 0.12f, signal);
+    const float3 cold = mix(float3(0.18f, 0.94f, 1.0f), float3(0.62f, 1.0f, 0.17f), palette);
+    const float3 hot = mix(float3(0.88f, 0.20f, 1.0f), float3(1.0f, 0.38f, 0.05f), palette);
+    const float3 dye = mix(cold, hot, smoothstep(-0.15f, 0.28f, base.r - base.g));
+    const float haze = lookedLuma(halo) * amount * 0.43f;
+    return float3(0.027f, 0.014f, 0.072f) + base * 0.13f + dye * (charge * 0.91f + haze);
+}
+
+static float3 infraredColor(float3 base, float amount, float palette, float detail) {
+    const float luma = lookedLuma(base);
+    const float foliage = smoothstep(0.015f, 0.16f, base.g - (base.r * 0.65f + base.b * 0.35f)) * amount;
+    const float sky = smoothstep(0.035f, 0.20f, base.b - base.r) * detail;
+    const float3 film = mix(float3(0.99f, 0.20f, 0.59f), float3(1.0f, 0.56f, 0.24f), palette);
+    const float3 ink = mix(float3(0.12f, 0.19f, 0.39f), float3(0.08f, 0.34f, 0.35f), palette);
+    const float3 neutral = mix(float3(luma), base, 0.44f) * float3(1.04f, 0.97f, 1.09f);
+    const float3 foliageColor = film * (0.34f + 0.65f * luma) + float3(0.13f * luma);
+    return mix(mix(neutral, foliageColor, foliage), ink * (0.39f + 0.55f * luma), sky);
+}
+
+static float halftoneDot(float2 position, float coverage) {
+    const float distance = length(fract(position) - 0.5f);
+    const float radius = sqrt(coverage) * 0.64f;
+    return smoothstep(0.0f, 0.10f, coverage) * (1.0f - smoothstep(max(0.0f, radius - 0.035f), radius + 0.035f, distance));
+}
+
+static float3 risographColor(float3 base, float2 position, float amount, float palette, float detail) {
+    const float luma = lookedLuma(base);
+    const float cells = mix(172.0f, 48.0f, amount);
+    const float density = clamp(1.10f - luma * 1.16f, 0.0f, 1.0f);
+    const float accent = clamp(density * 0.70f + (base.r - base.b) * 0.50f, 0.0f, 1.0f);
+    const float2 first = float2(position.x * 0.866f - position.y * 0.5f, position.x * 0.5f + position.y * 0.866f);
+    const float2 second = float2(position.x * 0.5f + position.y * 0.866f, -position.x * 0.866f + position.y * 0.5f);
+    const float darkDot = halftoneDot(first * cells, density);
+    const float colorDot = halftoneDot(second * cells + float2(0.22f, 0.34f), accent);
+    const float grain = fract(sin(dot(floor(position * 840.0f), float2(29.39f, 74.21f))) * 29473.19f);
+    const float3 paper = float3(0.97f, 0.93f, 0.84f) * (1.0f + (grain - 0.5f) * detail * 0.16f);
+    const float3 firstInk = mix(float3(0.20f, 0.34f, 0.70f), float3(0.13f, 0.49f, 0.45f), palette);
+    const float3 secondInk = mix(float3(0.91f, 0.27f, 0.51f), float3(0.97f, 0.50f, 0.20f), palette);
+    return paper * mix(float3(1.0f), firstInk, darkDot) * mix(float3(1.0f), secondInk, colorDot * 0.87f);
+}
+
+static float3 hologramColor(float3 base, float3 left, float3 right, float y, float palette, float detail) {
+    const float3 shifted = float3(left.r, base.g, right.b);
+    const float luma = lookedLuma(shifted);
+    const float scan = mix(1.0f, 0.38f + 0.62f * smoothstep(-0.4f, 0.64f, cos(y * 950.0f)), detail);
+    const float3 beam = mix(float3(0.18f, 0.92f, 1.0f), float3(0.85f, 0.49f, 1.0f), palette);
+    const float3 edge = abs(left - right) * mix(float3(1.0f, 0.68f, 0.24f), float3(0.44f, 0.62f, 1.0f), palette);
+    const float3 image = beam * (0.065f + pow(luma, 0.72f) * 0.72f) + shifted * 0.26f + edge * 0.43f;
+    return image * scan;
+}
+
+static float3 dreamglassColor(float3 base, float3 detailImage, float3 halo, float amount, float palette, float detail) {
+    const float3 tint = mix(float3(1.0f, 0.63f, 0.36f), float3(0.68f, 0.46f, 1.0f), palette);
+    const float3 diffusion = mix(base, detailImage, detail * 0.52f);
+    const float3 bloom = tint * (0.12f + halo * 1.42f) * amount;
+    return 1.0f - (1.0f - diffusion) * (1.0f - clamp(bloom, 0.0f, 0.90f));
+}
+
+[[stitchable]] float4 studioLook(coreimage::sample_t image, coreimage::sample_t detailImage,
+                                 coreimage::sample_t haloImage, float4 control, float4 frame,
+                                 coreimage::destination destination) {
+    const float3 base = displayColor(image);
+    const float2 pixel = destination.coord() - frame.xy;
+    const float amount = control.y;
+    const float palette = control.z;
+    const float detail = control.w;
+    float3 color = base;
+    switch (int(control.x)) {
+        case 0: color = nightCityColor(base, displayColor(haloImage), amount, palette, detail); break;
+        case 1: color = blacklightColor(base, displayColor(haloImage), amount, palette, detail); break;
+        case 2: color = infraredColor(base, amount, palette, detail); break;
+        case 3: color = risographColor(base, pixel / frame.z, amount, palette, detail); break;
+        case 4: color = hologramColor(base, displayColor(detailImage), displayColor(haloImage), pixel.y / frame.w, palette, detail); break;
+        case 5: color = dreamglassColor(base, displayColor(detailImage), displayColor(haloImage), amount, palette, detail); break;
+    }
+    return lookOutput(color, image.a);
+}

@@ -61,6 +61,11 @@ final class CameraModel: ObservableObject {
 }
 
 struct CameraView: View {
+    private enum LookSection: String {
+        case color = "Color"
+        case effect = "Effect"
+    }
+
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var camera = CameraModel()
     @State private var pinchBase: CGFloat?
@@ -70,6 +75,7 @@ struct CameraView: View {
     @State private var viewOnly = false
     @State private var showAdjustments = false
     @State private var showLookOptions = false
+    @State private var lookSection = LookSection.color
     @State private var showReshapeOptions = false
     @State private var manualDragCenter: CGPoint?
 
@@ -540,8 +546,11 @@ struct CameraView: View {
         HStack(spacing: 8) {
             VStack(spacing: 4) {
                 Menu {
-                    Picker("Filter", selection: $camera.look.filter) {
+                    Picker("Filter", selection: filterSelection) {
                         Text(CameraFilter.original.rawValue).tag(CameraFilter.original)
+                        Section("Studio") {
+                            ForEach(CameraFilter.studio) { Text($0.rawValue).tag($0) }
+                        }
                         Section("Creative") {
                             ForEach(CameraFilter.creative) { Text($0.rawValue).tag($0) }
                         }
@@ -573,7 +582,52 @@ struct CameraView: View {
         .disabled(!canEditEffects)
     }
 
+    private var filterSelection: Binding<CameraFilter> {
+        Binding(get: { camera.look.filter }, set: { filter in
+            camera.look.filter = filter
+            lookSection = filter.studioStyle == nil ? .color : .effect
+        })
+    }
+
     private var lookOptions: some View {
+        VStack(spacing: 7) {
+            if let style = camera.look.filter.studioStyle {
+                Picker("Filter adjustments", selection: $lookSection) {
+                    Text(LookSection.effect.rawValue).tag(LookSection.effect)
+                    Text(LookSection.color.rawValue).tag(LookSection.color)
+                }
+                .pickerStyle(.segmented)
+                if lookSection == .effect {
+                    studioOptions(style)
+                } else {
+                    colorOptions
+                }
+            } else {
+                colorOptions
+            }
+        }
+        .tint(accent)
+        .padding(.horizontal, 10)
+        .padding(.top, 8)
+        .background(panel, in: RoundedRectangle(cornerRadius: 10))
+        .disabled(!canEditEffects)
+    }
+
+    private func studioOptions(_ style: StudioStyle) -> some View {
+        let labels = style.controls
+        return VStack(spacing: 4) {
+            HStack(spacing: 12) {
+                lookSlider(labels.amount, value: $camera.look.effectTuning.amount, range: 0...1)
+                lookSlider(labels.palette, value: $camera.look.effectTuning.palette, range: 0...1)
+            }
+            HStack(spacing: 12) {
+                lookSlider(labels.detail, value: $camera.look.effectTuning.detail, range: 0...1)
+                resetLookButton("Reset effect") { camera.look.effectTuning = StudioTuning() }
+            }
+        }
+    }
+
+    private var colorOptions: some View {
         VStack(spacing: 4) {
             HStack(spacing: 12) {
                 lookSlider("Saturation", value: $camera.look.tuning.saturation)
@@ -589,21 +643,19 @@ struct CameraView: View {
                 } else {
                     Spacer(minLength: 0)
                 }
-                Button { camera.look.tuning = LookTuning() } label: {
-                    Text("Reset")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 44)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Reset filter tuning")
+                resetLookButton("Reset color") { camera.look.tuning = LookTuning() }
             }
         }
-        .tint(accent)
-        .padding(.horizontal, 10)
-        .padding(.top, 8)
-        .background(panel, in: RoundedRectangle(cornerRadius: 10))
-        .disabled(!canEditEffects)
+    }
+
+    private func resetLookButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 10)
+                .frame(minHeight: 44)
+        }
+        .buttonStyle(.plain)
     }
 
     private func lookSlider(_ title: String, value: Binding<Double>, range: ClosedRange<Double> = -1...1,
