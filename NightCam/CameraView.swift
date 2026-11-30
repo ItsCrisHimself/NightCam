@@ -618,11 +618,24 @@ struct CameraView: View {
         return VStack(spacing: 4) {
             HStack(spacing: 12) {
                 lookSlider(labels.amount, value: $camera.look.effectTuning.amount, range: 0...1)
-                lookSlider(labels.palette, value: $camera.look.effectTuning.palette, range: 0...1)
+                if style == .liquidChrome {
+                    lookSlider(labels.detail, value: $camera.look.effectTuning.detail, range: 0...1)
+                } else {
+                    lookSlider(labels.palette, value: $camera.look.effectTuning.palette, range: 0...1)
+                }
             }
             HStack(spacing: 12) {
-                lookSlider(labels.detail, value: $camera.look.effectTuning.detail, range: 0...1)
-                resetLookButton("Reset effect") { camera.look.effectTuning = StudioTuning() }
+                if style == .liquidChrome {
+                    Picker(labels.palette, selection: $camera.look.effectTuning.metalFinish) {
+                        ForEach(MetalFinish.allCases, id: \.self) { finish in
+                            Text(finish.rawValue).tag(finish)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                } else {
+                    lookSlider(labels.detail, value: $camera.look.effectTuning.detail, range: 0...1)
+                }
+                resetLookButton("Reset effect") { camera.look.effectTuning = style.defaultTuning }
             }
         }
     }

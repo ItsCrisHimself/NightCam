@@ -162,3 +162,74 @@ static float3 dreamglassColor(float3 base, float3 detailImage, float3 halo, floa
     }
     return lookOutput(color, image.a);
 }
+
+static float studioPersonAlpha(coreimage::sample_t matte) {
+    return smoothstep(0.16f, 0.80f, matte.r);
+}
+
+[[stitchable]] float4 blackoutStudioLook(coreimage::sample_t image, coreimage::sample_t matte,
+                                         float3 settings) {
+    const float3 base = displayColor(image);
+    const float luma = lookedLuma(base);
+    const float shadow = smoothstep(0.035f, 0.58f, luma);
+    const float shaped = luma * mix(1.0f, shadow, settings.x * 0.83f);
+    const float lit = 1.0f - pow(1.0f - shaped, 0.76f + settings.z * 1.05f);
+    const float3 person = float3(lit) + (base - luma) * (0.87f + 0.13f * shadow);
+    const float3 room = base * pow(settings.y, 1.25f);
+    return lookOutput(mix(room, person, studioPersonAlpha(matte)), image.a);
+}
+
+[[stitchable]] float4 liquidChromeLook(coreimage::sample_t image, coreimage::sample_t surface,
+                                        coreimage::sample_t matte, float3 metalTint, float shine,
+                                        float detail) {
+    const float coverage = studioPersonAlpha(matte);
+    if (coverage <= 0.0f) { return image; }
+
+    const float luma = lookedLuma(displayColor(image));
+    const float smoothLuma = lookedLuma(displayColor(surface));
+    const float relief = clamp(luma - smoothLuma, -0.16f, 0.16f);
+    const float tone = clamp(smoothLuma + relief * mix(0.35f, 1.46f, detail), 0.0f, 1.0f);
+
+    // A dark band between two bright reflections preserves the contours around folds and muscles.
+    const float middleReflection = smoothstep(0.20f, 0.41f, tone) * (1.0f - smoothstep(0.46f, 0.67f, tone));
+    const float topReflection = smoothstep(0.62f, 0.88f - shine * 0.14f, tone);
+    const float reflected = 0.057f + 0.21f * tone + 0.59f * middleReflection + 0.77f * topReflection;
+    const float polished = mix(0.09f + 0.75f * tone, reflected, 0.24f + shine * 0.76f);
+    const float3 tint = mix(metalTint, float3(1.0f), smoothstep(0.66f, 1.02f, polished));
+    const float texture = clamp(polished + relief * detail * 0.34f, 0.0f, 1.0f);
+    return mix(image, lookOutput(tint * texture, image.a), coverage);
+}
+
+static float flashGrain(uint2 cell, uint frame) {
+    uint hash = cell.x * 0x1f123bb5u ^ cell.y * 0x5f356495u ^ frame * 0x9e3779b9u;
+    hash ^= hash >> 16u;
+    hash *= 0x7feb352du;
+    hash ^= hash >> 15u;
+    return float(hash & 0xffffu) / 65535.0f - 0.5f;
+}
+
+[[stitchable]] float4 paparazziFlashLook(coreimage::sample_t image, float4 settings, float4 frame,
+                                          coreimage::destination destination) {
+    const float3 base = displayColor(image);
+    const float luma = lookedLuma(base);
+    const float2 pixel = destination.coord() - frame.xy;
+    const float2 radial = (pixel / frame.zw - float2(0.5f, 0.54f)) * float2(1.18f, 1.0f);
+    const float pool = 1.0f - smoothstep(0.05f, 0.61f, length(radial));
+    const float flash = settings.x * (0.43f + 0.57f * pool);
+    const float shadowDepth = settings.y * (0.67f + 0.33f * (1.0f - pool));
+    const float dark = luma * mix(1.0f, smoothstep(0.07f, 0.60f, luma), 0.86f * shadowDepth);
+    const float lit = 1.0f - pow(1.0f - dark, 1.0f + 2.25f * flash);
+    const float whites = smoothstep(0.54f, 0.95f, lit) * flash;
+    const float colorRetention = 1.0f - 0.42f * whites - 0.10f * shadowDepth * (1.0f - smoothstep(0.1f, 0.6f, lit));
+    float3 color = float3(lit * (1.0f - 0.25f * shadowDepth * (1.0f - pool)))
+        + (base - luma) * colorRetention + float3(0.042f, 0.021f, -0.024f) * whites;
+
+    if (settings.z > 0.0f) {
+        const float spacing = max(1.0f, min(frame.z, frame.w) / 1100.0f);
+        const uint2 cell = uint2(max(pixel, 0.0f) / spacing);
+        const uint seed = uint(settings.w + 8192.0f);
+        const float grain = flashGrain(cell, seed) * 0.73f + flashGrain(cell / 3u, seed + 29u) * 0.27f;
+        color += grain * settings.z * (0.074f + 0.21f * (1.0f - abs(2.0f * lit - 1.0f)));
+    }
+    return lookOutput(color, image.a);
+}

@@ -16,6 +16,8 @@ Open **Adjust** and choose **Anime**, **Anime Negative**, **Neon Ink**, **Soft P
 
 The **Studio** presets add cinematic color and glow (**Night City**), fluorescent color (**Blacklight**), false-color foliage (**Infrared Film**), printed dots and grain (**Risograph**), RGB split and scan lines (**Hologram**), and tinted bloom (**Dreamglass**). Open **Tune → Effect** for the chosen preset’s controls. Each Studio preset keeps its own settings while NightCam is open.
 
+**Blackout Studio** darkens the room around you. Set **Room visibility** to zero for a black background. **Liquid Chrome** gives you a metallic finish in silver, gold, or blue steel. Both follow people in the frame using on-device Vision. **Paparazzi Flash** adds the look of direct flash and adjustable grain.
+
 ## Waist & Belly
 
 In Photo or Video, tap **Adjust**, raise **Waist & Belly**, and drag the target onto your waist. **Manual** holds the area in place. In **Front**, align the sides of your waist with both yellow marks. In **Belly left** or **Belly right**, center your waist on the cross and line up your belly edge with the yellow mark. Use the sliders icon to adjust **Width** and **Height**. Anything inside the manual area can move, including a hand or the background. The guide appears in the viewfinder.

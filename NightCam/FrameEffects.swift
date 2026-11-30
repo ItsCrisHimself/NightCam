@@ -2,6 +2,9 @@ import CoreImage
 
 enum CameraFilter: String, CaseIterable, Identifiable {
     case original = "Original"
+    case blackoutStudio = "Blackout Studio"
+    case liquidChrome = "Liquid Chrome"
+    case paparazziFlash = "Paparazzi Flash"
     case nightCity = "Night City"
     case blacklight = "Blacklight"
     case infraredFilm = "Infrared Film"
@@ -25,12 +28,15 @@ enum CameraFilter: String, CaseIterable, Identifiable {
     case instant = "Instant"
 
     var id: Self { self }
-    static let studio: [Self] = [.nightCity, .blacklight, .infraredFilm, .risograph, .hologram, .dreamglass]
+    static let studio = allCases.filter { $0.studioStyle != nil }
     static let creative: [Self] = [.anime, .animeNegative, .neonInk, .softPortrait]
     static let classic = allCases.filter { $0 != .original && !studio.contains($0) && !creative.contains($0) }
 
     var studioStyle: StudioStyle? {
         switch self {
+        case .blackoutStudio: return .blackoutStudio
+        case .liquidChrome: return .liquidChrome
+        case .paparazziFlash: return .paparazziFlash
         case .nightCity: return .nightCity
         case .blacklight: return .blacklight
         case .infraredFilm: return .infraredFilm
@@ -41,11 +47,13 @@ enum CameraFilter: String, CaseIterable, Identifiable {
         }
     }
 
-    func apply(to image: CIImage, effect: StudioTuning) -> CIImage {
+    func apply(to image: CIImage, effect: StudioTuning, personMatte: CIImage?, grainPhase: Double) -> CIImage {
         switch self {
-        case .nightCity, .blacklight, .infraredFilm, .risograph, .hologram, .dreamglass:
+        case .blackoutStudio, .liquidChrome, .paparazziFlash,
+             .nightCity, .blacklight, .infraredFilm, .risograph, .hologram, .dreamglass:
             guard let style = studioStyle else { return image }
-            return StudioLooks.apply(style, to: image, tuning: effect)
+            return StudioLooks.apply(style, to: image, tuning: effect, personMatte: personMatte,
+                                     grainPhase: grainPhase)
         case .original: return image
         case .anime: return CreativeLooks.illustrate(image, negative: false)
         case .animeNegative: return CreativeLooks.illustrate(image, negative: true)
@@ -116,7 +124,7 @@ struct CameraLook {
     var effectTuning: StudioTuning {
         get {
             guard let style = filter.studioStyle else { return StudioTuning() }
-            return studioTuning[style] ?? StudioTuning()
+            return studioTuning[style] ?? style.defaultTuning
         }
         set {
             if let style = filter.studioStyle { studioTuning[style] = newValue }
@@ -127,11 +135,21 @@ struct CameraLook {
         (filter == .original || tuning.intensity == 0) && !tuning.hasColorAdjustment
     }
 
-    func apply(to image: CIImage) -> CIImage {
+    var needsPersonMatte: Bool {
+        tuning.intensity > 0 && (filter == .blackoutStudio || filter == .liquidChrome)
+    }
+
+    func applyToStill(_ image: CIImage) -> CIImage {
+        let matte = needsPersonMatte ? PersonMatte(quality: .accurate).mask(for: image) : nil
+        return apply(to: image, personMatte: matte)
+    }
+
+    func apply(to image: CIImage, personMatte: CIImage?, grainPhase: Double = 0) -> CIImage {
         let extent = image.extent
         var output = image
         if filter != .original, tuning.intensity > 0 {
-            let styled = filter.apply(to: image, effect: effectTuning).cropped(to: extent)
+            let styled = filter.apply(to: image, effect: effectTuning, personMatte: personMatte,
+                                      grainPhase: grainPhase).cropped(to: extent)
             output = tuning.intensity == 1 ? styled : image.applyingFilter("CIDissolveTransition", parameters: [
                 kCIInputTargetImageKey: styled, kCIInputTimeKey: tuning.intensity
             ])

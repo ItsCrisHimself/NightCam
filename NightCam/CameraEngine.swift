@@ -45,6 +45,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
     private var startTicket: UUID?
     private var look = CameraLook()
+    private var liveMatte: PersonMatte?
     private var reshape = TorsoReshapeSettings()
     private lazy var torsoTracker = TorsoTracker(captureQueue: queue)
     private var torsoTracking = TorsoTrackingStatus.off {
@@ -99,6 +100,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 if activity.isExposing { endExposure(save: false) }
                 if session.isRunning { session.stopRunning() }
                 frames.store(nil)
+                liveMatte = nil
                 resetDepthReading()
                 resetTorsoTracking()
                 if activity == .ready { activity = .unavailable }
@@ -153,7 +155,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
 
     func setLook(_ look: CameraLook) {
-        queue.async { [self] in self.look = look }
+        queue.async { [self] in
+            self.look = look
+            if !look.needsPersonMatte { liveMatte = nil }
+        }
     }
 
     func setLidar(_ settings: LidarSettings) {
@@ -260,7 +265,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         } else {
             reshapedImage = source
         }
-        publishFrame(look.apply(to: reshapedImage), timestamp: timestamp)
+        let matte = personMatte(for: look, image: reshapedImage, pixels: reshapedImage === source ? pixels : nil)
+        let grainPhase = timestamp.isNumeric ? floor(timestamp.seconds.truncatingRemainder(dividingBy: 60) * 120) : 0
+        publishFrame(look.apply(to: reshapedImage, personMatte: matte, grainPhase: grainPhase), timestamp: timestamp)
     }
 
     func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
@@ -301,6 +308,13 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         lastDepthFrame = 0
         nextDepthReading = 0
         depthReading = .waiting
+    }
+
+    private func personMatte(for look: CameraLook, image: CIImage, pixels: CVPixelBuffer? = nil) -> CIImage? {
+        guard look.needsPersonMatte else { return nil }
+        let matte = liveMatte ?? PersonMatte(quality: .balanced)
+        liveMatte = matte
+        return matte.mask(for: image, pixels: pixels)
     }
 
     private func publishFrame(_ image: CIImage, timestamp: CMTime) {
@@ -358,6 +372,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         if session.isRunning { session.stopRunning() }
         input = nil
         frames.store(nil)
+        liveMatte = nil
         frameSize = .zero
         resetDepthReading()
         resetTorsoTracking()
@@ -498,8 +513,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             let minimum = max(1, device.minAvailableVideoZoomFactor)
             let maximum = max(minimum, min(device.maxAvailableVideoZoomFactor, 15 * rawZoomAt1x))
             let clamped = min(max(rawZoom, minimum), maximum)
-            if reshape.isTracking, abs(clamped - device.videoZoomFactor) > device.videoZoomFactor * 0.14 {
-                resetTorsoTracking()
+            if abs(clamped - device.videoZoomFactor) > device.videoZoomFactor * 0.14 {
+                if reshape.isTracking { resetTorsoTracking() }
+                liveMatte = nil
             }
             device.videoZoomFactor = clamped
             emit(.camera(CameraInfo(front: wantsFront, lenses: CameraLens.allCases.filter { backCameras[$0] != nil },
@@ -545,7 +561,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                     if reshaped == nil, captureLook.isNeutral {
                         CaptureMedia.saveJPEG(data) { self.saved(message, error: $0) }
                     } else {
-                        CaptureMedia.saveImage(captureLook.apply(to: reshaped ?? image), context: renderer) {
+                        CaptureMedia.saveImage(captureLook.applyToStill(reshaped ?? image), context: renderer) {
                             self.saved(message, error: $0)
                         }
                     }
@@ -739,7 +755,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             if run.deadline == nil { startCountdown(run, at: now) }
             if now >= run.nextPreview {
                 let snapshot = try accumulator.snapshot(fullResolution: false)
-                frames.store(run.look.apply(to: snapshot))
+                let matte = personMatte(for: run.look, image: snapshot)
+                frames.store(run.look.apply(to: snapshot, personMatte: matte))
                 run.nextPreview = now + .milliseconds(200)
             }
         } catch { endExposure(save: false, error: error) }
@@ -769,6 +786,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private func endExposure(save: Bool, error: Error? = nil) {
         guard let run = exposure else { return }
         exposure = nil
+        liveMatte = nil
         run.timer?.cancel()
         do { try run.camera?.restore() }
         catch { report(error) }
@@ -781,9 +799,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
         activity = .saving
         do {
-            let image = run.look.apply(to: try accumulator.snapshot(fullResolution: true))
+            let snapshot = try accumulator.snapshot(fullResolution: true)
             let renderer = context
-            exportQueue.async { [weak self] in
+            exportQueue.async { [weak self, look = run.look] in
+                let image = look.applyToStill(snapshot)
                 CaptureMedia.saveImage(image, context: renderer) { self?.saved("Long exposure saved", error: $0) }
             }
         } catch { noticeAndReturn(error) }
@@ -798,6 +817,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         if activity == .startingVideo { cancelVideoStart() }
         if activity.isExposing { endExposure(save: false) }
         frames.store(nil)
+        liveMatte = nil
         resetDepthReading()
         resetTorsoTracking()
         if activity == .ready { activity = .unavailable }
