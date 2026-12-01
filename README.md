@@ -18,6 +18,8 @@ The **Studio** presets add cinematic color and glow (**Night City**), fluorescen
 
 **Blackout Studio** darkens the room around you. Set **Room visibility** to zero for a black background. **Liquid Chrome** gives you a metallic finish in silver, gold, or blue steel. Both follow people in the frame using on-device Vision. **Paparazzi Flash** adds the look of direct flash and adjustable grain.
 
+**Stage Tan** is for posing. In **Tune → Effect**, set **Tan depth**, choose **Golden**, **Bronze**, or **Deep**, and adjust **Definition** and **Sheen** separately. It targets visible skin and enhances the highlights and shadows already in the shot. Try light from the side or above to bring out more definition.
+
 ## Waist & Belly
 
 In Photo or Video, tap **Adjust**, raise **Waist & Belly**, and drag the target onto your waist. **Manual** holds the area in place. In **Front**, align the sides of your waist with both yellow marks. In **Belly left** or **Belly right**, center your waist on the cross and line up your belly edge with the yellow mark. Use the sliders icon to adjust **Width** and **Height**. Anything inside the manual area can move, including a hand or the background. The guide appears in the viewfinder.

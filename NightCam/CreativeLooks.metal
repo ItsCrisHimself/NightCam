@@ -233,3 +233,56 @@ static float flashGrain(uint2 cell, uint frame) {
     }
     return lookOutput(color, image.a);
 }
+
+static float stageSkinKey(float3 color) {
+    const float strength = max(color.r, 0.12f);
+    const float warmth = color.r - color.b;
+    const float hue = (color.g - color.b) / max(warmth, 0.03f);
+    const float chroma = (color.r - min(color.g, color.b)) / strength;
+    const float warm = smoothstep(0.035f, 0.13f, warmth / strength);
+    const float skinHue = smoothstep(-0.29f, -0.05f, hue) * (1.0f - smoothstep(0.75f, 0.97f, hue));
+    const float saturation = 1.0f - smoothstep(0.59f, 0.87f, chroma);
+    return warm * skinHue * saturation * smoothstep(0.035f, 0.11f, lookedLuma(color));
+}
+
+[[stitchable]] float4 stageTanLook(coreimage::sample_t image, coreimage::sample_t closeImage,
+                                   coreimage::sample_t broadImage, coreimage::sample_t matte,
+                                   float3 settings, float4 pigment) {
+    const float person = studioPersonAlpha(matte);
+    if (person <= 0.0f) { return image; }
+
+    const float3 base = displayColor(image);
+    const float3 close = displayColor(closeImage);
+    const float luma = lookedLuma(base);
+    const float closeLuma = lookedLuma(close);
+    const float closeSkin = stageSkinKey(close);
+    const float channelSpread = max(base.r, max(base.g, base.b)) - min(base.r, min(base.g, base.b));
+    const float specular = (1.0f - smoothstep(0.018f, 0.12f, channelSpread))
+        * smoothstep(0.03f, 0.14f, luma - closeLuma);
+    const float coverage = person * max(stageSkinKey(base), 0.63f * specular * closeSkin);
+    if (coverage <= 0.0f) { return image; }
+
+    const float3 broad = displayColor(broadImage);
+    const float broadLuma = lookedLuma(broad);
+    const float band = closeLuma - broadLuma;
+    const float surface = closeSkin * stageSkinKey(broad) * smoothstep(0.53f, 0.91f, matte.r);
+    // Use the difference between two blurred images to emphasize broad contours without sharpening pores.
+    const float relief = band / max(broadLuma, 0.16f);
+    const float definition = clamp(relief * 1.85f, -0.34f, 0.36f)
+        * smoothstep(0.008f, 0.036f, abs(band)) * settings.y * surface;
+
+    const float highlightProtection = smoothstep(0.67f, 0.97f, luma);
+    const float tan = settings.x * (0.43f + 0.57f * smoothstep(0.075f, 0.43f, closeLuma))
+        * (1.0f - 0.46f * highlightProtection);
+    const float dim = 1.0f - tan * pigment.w;
+    const float tannedLuma = luma * dim;
+    const float3 tanChroma = (pigment.rgb - lookedLuma(pigment.rgb)) * (0.34f + 0.45f * tannedLuma);
+    const float3 chroma = mix((base - luma) * dim, tanChroma, tan * 0.61f);
+    const float3 shaded = float3(tannedLuma * (1.0f + definition)) + chroma;
+
+    const float localPeak = (luma - broadLuma) / max(broadLuma, 0.16f);
+    const float sheen = (0.78f * smoothstep(0.06f, 0.43f, localPeak) + 0.22f * smoothstep(0.54f, 0.90f, luma))
+        * smoothstep(0.14f, 0.48f, luma) * settings.z * surface;
+    const float3 finished = mix(shaded, float3(1.0f, 0.95f, 0.87f), sheen * 0.42f);
+    return mix(image, lookOutput(finished, image.a), coverage);
+}

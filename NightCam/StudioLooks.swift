@@ -10,6 +10,7 @@ enum StudioStyle: Int {
     case blackoutStudio = 6
     case liquidChrome = 7
     case paparazziFlash = 8
+    case stageTan = 9
 
     var controls: (amount: String, palette: String, detail: String) {
         switch self {
@@ -22,14 +23,18 @@ enum StudioStyle: Int {
         case .blackoutStudio: return ("Shadow depth", "Room visibility", "Subject light")
         case .liquidChrome: return ("Shine", "Metal", "Surface detail")
         case .paparazziFlash: return ("Flash strength", "Shadow depth", "Grain")
+        case .stageTan: return ("Tan depth", "Sheen", "Definition")
         }
     }
+
+    var usesPersonMatte: Bool { self == .stageTan || self == .blackoutStudio || self == .liquidChrome }
 
     var defaultTuning: StudioTuning {
         switch self {
         case .blackoutStudio: return StudioTuning(amount: 0.60, palette: 0.10, detail: 0.55)
         case .liquidChrome: return StudioTuning(amount: 0.75, detail: 0.50)
         case .paparazziFlash: return StudioTuning(amount: 0.75, palette: 0.60, detail: 0.40)
+        case .stageTan: return StudioTuning(amount: 0.55, palette: 0.25, detail: 0.70)
         default: return StudioTuning()
         }
     }
@@ -49,11 +54,26 @@ enum MetalFinish: String, CaseIterable {
     }
 }
 
+enum TanTone: String, CaseIterable {
+    case golden = "Golden"
+    case bronze = "Bronze"
+    case deep = "Deep"
+
+    var pigment: CIVector {
+        switch self {
+        case .golden: return CIVector(x: 1.0, y: 0.78, z: 0.49, w: 0.34)
+        case .bronze: return CIVector(x: 1.0, y: 0.67, z: 0.48, w: 0.43)
+        case .deep: return CIVector(x: 1.0, y: 0.58, z: 0.46, w: 0.52)
+        }
+    }
+}
+
 struct StudioTuning {
     var amount = 0.55
     var palette = 0.50
     var detail = 0.50
     var metalFinish = MetalFinish.silver
+    var tanTone = TanTone.bronze
 }
 
 enum StudioLooks {
@@ -62,6 +82,7 @@ enum StudioLooks {
     private static let blackoutKernel = makeKernel("blackoutStudioLook")
     private static let chromeKernel = makeKernel("liquidChromeLook")
     private static let flashKernel = makeKernel("paparazziFlashLook")
+    private static let stageTanKernel = makeKernel("stageTanLook")
 
     static func apply(_ style: StudioStyle, to image: CIImage, tuning: StudioTuning,
                       personMatte: CIImage?, grainPhase: Double) -> CIImage {
@@ -100,6 +121,14 @@ enum StudioLooks {
                                     z: CGFloat(tuning.detail), w: CGFloat(grainPhase))
             let frame = CIVector(x: extent.minX, y: extent.minY, z: extent.width, w: extent.height)
             return flashKernel?.apply(extent: extent, arguments: [image, settings, frame]) ?? image
+        case .stageTan:
+            guard let matte = personMatte, let kernel = stageTanKernel,
+                  tuning.amount > 0 || tuning.palette > 0 || tuning.detail > 0 else { return image }
+            let close = blur(image, fraction: 0.0055)
+            let broad = blur(image, fraction: 0.033)
+            let settings = CIVector(x: CGFloat(tuning.amount), y: CGFloat(tuning.detail), z: CGFloat(tuning.palette))
+            return kernel.apply(extent: extent, arguments: [image, close, broad, matte, settings, tuning.tanTone.pigment])
+                ?? image
         }
 
         let settings = CIVector(x: CGFloat(style.rawValue), y: CGFloat(tuning.amount),

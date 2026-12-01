@@ -2,6 +2,7 @@ import CoreImage
 
 enum CameraFilter: String, CaseIterable, Identifiable {
     case original = "Original"
+    case stageTan = "Stage Tan"
     case blackoutStudio = "Blackout Studio"
     case liquidChrome = "Liquid Chrome"
     case paparazziFlash = "Paparazzi Flash"
@@ -34,6 +35,7 @@ enum CameraFilter: String, CaseIterable, Identifiable {
 
     var studioStyle: StudioStyle? {
         switch self {
+        case .stageTan: return .stageTan
         case .blackoutStudio: return .blackoutStudio
         case .liquidChrome: return .liquidChrome
         case .paparazziFlash: return .paparazziFlash
@@ -49,7 +51,7 @@ enum CameraFilter: String, CaseIterable, Identifiable {
 
     func apply(to image: CIImage, effect: StudioTuning, personMatte: CIImage?, grainPhase: Double) -> CIImage {
         switch self {
-        case .blackoutStudio, .liquidChrome, .paparazziFlash,
+        case .stageTan, .blackoutStudio, .liquidChrome, .paparazziFlash,
              .nightCity, .blacklight, .infraredFilm, .risograph, .hologram, .dreamglass:
             guard let style = studioStyle else { return image }
             return StudioLooks.apply(style, to: image, tuning: effect, personMatte: personMatte,
@@ -136,7 +138,7 @@ struct CameraLook {
     }
 
     var needsPersonMatte: Bool {
-        tuning.intensity > 0 && (filter == .blackoutStudio || filter == .liquidChrome)
+        tuning.intensity > 0 && filter.studioStyle?.usesPersonMatte == true
     }
 
     func applyToStill(_ image: CIImage) -> CIImage {

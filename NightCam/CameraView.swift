@@ -618,7 +618,7 @@ struct CameraView: View {
         return VStack(spacing: 4) {
             HStack(spacing: 12) {
                 lookSlider(labels.amount, value: $camera.look.effectTuning.amount, range: 0...1)
-                if style == .liquidChrome {
+                if style == .liquidChrome || style == .stageTan {
                     lookSlider(labels.detail, value: $camera.look.effectTuning.detail, range: 0...1)
                 } else {
                     lookSlider(labels.palette, value: $camera.look.effectTuning.palette, range: 0...1)
@@ -632,6 +632,21 @@ struct CameraView: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                } else if style == .stageTan {
+                    lookSlider(labels.palette, value: $camera.look.effectTuning.palette, range: 0...1)
+                    Menu {
+                        Picker("Tan tone", selection: $camera.look.effectTuning.tanTone) {
+                            ForEach(TanTone.allCases, id: \.self) { tone in
+                                Text(tone.rawValue).tag(tone)
+                            }
+                        }
+                    } label: {
+                        Label(camera.look.effectTuning.tanTone.rawValue, systemImage: "chevron.up.chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .frame(minHeight: 44)
+                    }
+                    .accessibilityLabel("Tan tone")
+                    .accessibilityValue(camera.look.effectTuning.tanTone.rawValue)
                 } else {
                     lookSlider(labels.detail, value: $camera.look.effectTuning.detail, range: 0...1)
                 }
