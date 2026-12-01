@@ -12,6 +12,7 @@ enum StudioStyle: Int {
     case paparazziFlash = 8
     case stageTan = 9
     case marbleStatue = 10
+    case bodyOil = 11
 
     var controls: (amount: String, palette: String, detail: String) {
         switch self {
@@ -26,10 +27,16 @@ enum StudioStyle: Int {
         case .paparazziFlash: return ("Flash strength", "Shadow depth", "Grain")
         case .stageTan: return ("Tan depth", "Sheen", "Definition")
         case .marbleStatue: return ("Relief", "Stone tone", "Veining")
+        case .bodyOil: return ("Gloss", "Shine spread", "Highlight warmth")
         }
     }
 
-    var usesPersonMatte: Bool { self == .stageTan || self == .marbleStatue || self == .blackoutStudio || self == .liquidChrome }
+    var usesPersonMatte: Bool {
+        switch self {
+        case .stageTan, .bodyOil, .marbleStatue, .blackoutStudio, .liquidChrome: return true
+        default: return false
+        }
+    }
 
     var defaultTuning: StudioTuning {
         switch self {
@@ -38,6 +45,7 @@ enum StudioStyle: Int {
         case .paparazziFlash: return StudioTuning(amount: 0.75, palette: 0.60, detail: 0.40)
         case .stageTan: return StudioTuning(amount: 0.55, palette: 0.25, detail: 0.70)
         case .marbleStatue: return StudioTuning(amount: 0.65, palette: 0, detail: 0.35)
+        case .bodyOil: return StudioTuning(amount: 0.70, palette: 0.40, detail: 0.25)
         default: return StudioTuning()
         }
     }
@@ -88,6 +96,7 @@ enum StudioLooks {
     private static let flashKernel = makeKernel("paparazziFlashLook")
     private static let stageTanKernel = makeKernel("stageTanLook")
     private static let marbleKernel = makeKernel("marbleStatueLook")
+    private static let bodyOilKernel = makeKernel("bodyOilLook")
 
     static func apply(_ style: StudioStyle, to image: CIImage, tuning: StudioTuning,
                       personMatte: PersonMatteFrame?, grainPhase: Double) -> CIImage {
@@ -142,6 +151,12 @@ enum StudioLooks {
             let settings = CIVector(x: CGFloat(tuning.amount), y: CGFloat(tuning.palette), z: CGFloat(tuning.detail))
             let subject = CIVector(x: bounds.midX, y: bounds.minY, z: max(bounds.height, shortSide * 0.32))
             return marbleKernel?.apply(extent: extent, arguments: [image, soft, matte.image, settings, subject]) ?? image
+        case .bodyOil:
+            guard tuning.amount > 0, let matte = personMatte?.image, let kernel = bodyOilKernel else { return image }
+            let surface = blur(image, fraction: 0.0038)
+            let surrounding = blur(image, fraction: 0.025 + tuning.palette * 0.010)
+            let settings = CIVector(x: CGFloat(tuning.amount), y: CGFloat(tuning.palette), z: CGFloat(tuning.detail))
+            return kernel.apply(extent: extent, arguments: [image, surface, surrounding, matte, settings]) ?? image
         }
 
         let settings = CIVector(x: CGFloat(style.rawValue), y: CGFloat(tuning.amount),

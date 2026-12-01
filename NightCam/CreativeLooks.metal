@@ -245,6 +245,41 @@ static float stageSkinKey(float3 color) {
     return warm * skinHue * saturation * smoothstep(0.035f, 0.11f, lookedLuma(color));
 }
 
+[[stitchable]] float4 bodyOilLook(coreimage::sample_t image, coreimage::sample_t surfaceImage,
+                                   coreimage::sample_t surroundingImage, coreimage::sample_t matte,
+                                   float3 settings) {
+    const float person = studioPersonAlpha(matte);
+    if (person <= 0.0f || settings.x <= 0.0f) { return image; }
+
+    const float3 base = displayColor(image);
+    const float3 surface = displayColor(surfaceImage);
+    const float luma = lookedLuma(base);
+    const float surfaceLuma = lookedLuma(surface);
+    const float surfaceSkin = stageSkinKey(surface);
+    const float chroma = max(base.r, max(base.g, base.b)) - min(base.r, min(base.g, base.b));
+    const float existingGlint = (1.0f - smoothstep(0.028f, 0.13f, chroma))
+        * smoothstep(0.035f, 0.16f, luma - surfaceLuma);
+    const float coverage = person * max(stageSkinKey(base), existingGlint * surfaceSkin);
+    if (coverage <= 0.0f) { return image; }
+
+    // Find lit contours at skin scale, then add a soft reflection over the existing shading.
+    const float3 surrounding = displayColor(surroundingImage);
+    const float surroundingLuma = lookedLuma(surrounding);
+    const float relativeLight = (surfaceLuma - surroundingLuma) / max(surroundingLuma, 0.16f);
+    const float ridge = smoothstep(mix(0.077f, 0.026f, settings.y), mix(0.29f, 0.14f, settings.y), relativeLight);
+    const float softLight = smoothstep(mix(0.53f, 0.30f, settings.y), 0.88f, surfaceLuma);
+    const float fineLight = smoothstep(0.022f, 0.12f, luma - surfaceLuma);
+    const float support = mix(0.36f, 1.0f, surfaceSkin * stageSkinKey(surrounding))
+        * smoothstep(0.37f, 0.86f, matte.r) * smoothstep(0.12f, 0.29f, surfaceLuma);
+    const float reflection = clamp(0.72f * ridge + 0.43f * softLight + 0.21f * fineLight * ridge, 0.0f, 1.0f);
+    const float shoulder = 1.0f - 0.77f * smoothstep(0.76f, 0.99f, luma);
+    const float glow = 0.80f * reflection * settings.x * support * shoulder;
+    const float3 light = mix(float3(0.98f, 0.99f, 1.0f), float3(1.0f, 0.91f, 0.76f), settings.z);
+    const float shadow = settings.x * support * (1.0f - reflection) * 0.061f;
+    const float3 coated = base * (1.0f - shadow);
+    return mix(image, lookOutput(coated + (1.0f - coated) * glow * light, image.a), coverage);
+}
+
 [[stitchable]] float4 stageTanLook(coreimage::sample_t image, coreimage::sample_t closeImage,
                                    coreimage::sample_t broadImage, coreimage::sample_t matte,
                                    coreimage::sample_t fineImage, float4 settings, float4 pigment) {

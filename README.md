@@ -24,6 +24,8 @@ The **Studio** presets add cinematic color and glow (**Night City**), fluorescen
 
 Use **Vascular Detail** under Stage Tan to bring out fine lines already visible on skin. Adjust it separately from **Definition**, which works on broader contours. **Marble Statue** uses the actual pose and shading for a stone finish. Adjust **Stone tone** from ivory to dark marble and set **Relief** and **Veining**.
 
+**Body Oil** adds glossy highlights to visible skin. In **Tune → Effect**, set **Gloss** for strength, **Shine spread** for tight or broad highlights, and **Highlight warmth** for a cooler or warmer reflection.
+
 ## Waist & Belly
 
 In Photo or Video, tap **Adjust**, raise **Waist & Belly**, and drag the target onto your waist. **Manual** holds the area in place by default. In **Front / back**, align the sides of your waist with both yellow marks. In **Belly left** or **Belly right**, center your waist on the cross and line up your belly edge with the yellow mark. Use the sliders icon to adjust **Width** and **Height**. Anything inside the manual area can move, including a hand or the background. The guide appears in the viewfinder.
