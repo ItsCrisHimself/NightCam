@@ -33,6 +33,7 @@ struct TorsoReshapeSettings {
     var manual = ManualTorsoTarget()
 
     var isTracking: Bool { strength > 0 && mode == .tracking }
+    var isFollowingHips: Bool { strength > 0 && mode == .manual && manual.followHips }
 }
 
 struct ManualTorsoTarget {
@@ -44,15 +45,17 @@ struct ManualTorsoTarget {
     var width = 0.44
     var height = 0.23
     var profile = TorsoProfile.auto
+    var followHips = false
+    var followOffset = CGPoint.zero
 
     static func waistRadius(in guide: CGRect) -> CGFloat { guide.width / (2 * guideToWaistRatio) }
 
     // UI coordinates start at the top-left; sizes are fractions of the camera frame.
-    func guide(in frame: CGRect) -> CGRect {
+    func guide(in frame: CGRect, following followedCenter: CGPoint? = nil) -> CGRect {
         let width = CGFloat(min(Self.widthRange.upperBound, max(Self.widthRange.lowerBound, self.width)))
         let height = CGFloat(min(Self.heightRange.upperBound, max(Self.heightRange.lowerBound, self.height)))
-        let centerX = min(1 - width / 2, max(width / 2, center.x))
-        let centerY = min(1 - height / 2, max(height / 2, center.y))
+        let centerX = followedCenter?.x ?? min(1 - width / 2, max(width / 2, center.x))
+        let centerY = followedCenter?.y ?? min(1 - height / 2, max(height / 2, center.y))
         return CGRect(x: frame.minX + (centerX - width / 2) * frame.width,
                       y: frame.minY + (centerY - height / 2) * frame.height,
                       width: width * frame.width, height: height * frame.height)

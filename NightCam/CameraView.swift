@@ -15,6 +15,7 @@ final class CameraModel: ObservableObject {
     @Published private(set) var depthReading = LidarReading.waiting
     @Published private(set) var notice: Notice?
     @Published private(set) var torsoTracking = TorsoTrackingStatus.off
+    @Published private(set) var followedWaist: CGPoint?
     @Published var look = CameraLook() {
         didSet { engine.setLook(look) }
     }
@@ -37,6 +38,7 @@ final class CameraModel: ObservableObject {
             case let .frameSize(size): self.frameSize = size
             case let .depthReading(reading): self.depthReading = reading
             case let .torsoTracking(status): self.torsoTracking = status
+            case let .followedWaist(center): self.followedWaist = center
             case let .notice(message, isError): self.notice = Notice(message: message, isError: isError)
             }
         }
@@ -195,9 +197,13 @@ struct CameraView: View {
     private var showsManualGuide: Bool {
         !viewOnly && canEditEffects && camera.mode.supportsReshape && camera.reshape.mode == .manual
             && (camera.reshape.strength > 0 || showAdjustments && showReshapeOptions)
+            && (!camera.reshape.isFollowingHips || camera.followedWaist != nil)
     }
 
     private var alignmentHint: String? {
+        if !viewOnly, canEditEffects, camera.mode.supportsReshape, camera.reshape.isFollowingHips {
+            return camera.torsoTracking == .searching ? "Keep your hips in view" : nil
+        }
         if showsManualGuide {
             return camera.reshape.manual.profile == .auto
                 ? "Line up both sides of your waist with the yellow marks"
@@ -212,7 +218,8 @@ struct CameraView: View {
 
     private func manualGuide(in viewSize: CGSize) -> some View {
         let frame = framing.imageFrame(imageSize: camera.frameSize, viewSize: viewSize)
-        let guide = camera.reshape.manual.guide(in: frame)
+        let follows = camera.reshape.isFollowingHips
+        let guide = camera.reshape.manual.guide(in: frame, following: follows ? camera.followedWaist : nil)
         let center = CGPoint(x: guide.midX, y: guide.midY)
         return ZStack {
             RoundedRectangle(cornerRadius: 12)
@@ -235,16 +242,25 @@ struct CameraView: View {
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .named("viewfinder"))
                     .onChanged { value in
-                        let origin = manualDragCenter ?? center
+                        guard frame.width > 0, frame.height > 0 else { return }
+                        let start = follows ? camera.reshape.manual.followOffset : imagePoint(at: center, in: viewSize)
+                        let origin = manualDragCenter ?? start
                         manualDragCenter = origin
-                        let moved = CGPoint(x: origin.x + value.translation.width, y: origin.y + value.translation.height)
-                        camera.reshape.manual.center = imagePoint(at: moved, in: viewSize)
+                        let x = origin.x + value.translation.width / frame.width
+                        let y = origin.y + value.translation.height / frame.height
+                        if follows {
+                            camera.reshape.manual.followOffset = CGPoint(x: min(0.28, max(-0.28, x)),
+                                                                         y: min(0.28, max(-0.28, y)))
+                        } else {
+                            camera.reshape.manual.center = CGPoint(x: min(1, max(0, x)), y: min(1, max(0, y)))
+                        }
                     }
                     .onEnded { _ in manualDragCenter = nil })
                 .accessibilityLabel("Manual waist target")
-                .accessibilityHint("Drag to place the target over your waist")
+                .accessibilityHint(follows ? "Drag to adjust the target relative to your hips" : "Drag to place the target over your waist")
                 .position(center)
         }
+        .onChange(of: follows) { _ in manualDragCenter = nil }
         .onDisappear { manualDragCenter = nil }
     }
 
@@ -749,6 +765,10 @@ struct CameraView: View {
             }
             .pickerStyle(.segmented)
             if camera.reshape.mode == .manual {
+                Toggle("Follow hips", isOn: $camera.reshape.manual.followHips)
+                    .font(.subheadline)
+                    .tint(accent)
+                    .accessibilityHint("Moves the manual target with your hips")
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 0) {
                         Text("Width").font(.caption)
@@ -763,6 +783,7 @@ struct CameraView: View {
                         camera.reshape.manual.center = defaults.center
                         camera.reshape.manual.width = defaults.width
                         camera.reshape.manual.height = defaults.height
+                        camera.reshape.manual.followOffset = defaults.followOffset
                     } label: {
                         Image(systemName: "arrow.counterclockwise")
                             .font(.caption.weight(.semibold))
@@ -799,7 +820,7 @@ struct CameraView: View {
     private func profilePicker(selection: Binding<TorsoProfile>, manual: Bool) -> some View {
         Picker("Body position", selection: selection) {
             ForEach(TorsoProfile.allCases) { profile in
-                Text(manual && profile == .auto ? "Front" : profile.rawValue).tag(profile)
+                Text(manual && profile == .auto ? "Front / back" : profile.rawValue).tag(profile)
             }
         }
         .pickerStyle(.segmented)
@@ -807,9 +828,12 @@ struct CameraView: View {
     }
 
     private var torsoStatusLabel: String {
+        if camera.reshape.isFollowingHips, camera.torsoTracking != .unavailable {
+            return camera.torsoTracking == .tracking ? "Following hips" : "Finding hips"
+        }
         if camera.reshape.mode == .manual, camera.torsoTracking != .unavailable {
             let profile = camera.reshape.manual.profile
-            return profile == .auto ? "Manual · Front" : "Manual · \(profile.rawValue)"
+            return profile == .auto ? "Manual · Front / back" : "Manual · \(profile.rawValue)"
         }
         switch camera.torsoTracking {
         case .off, .searching: return "Frame your shoulders and hips"

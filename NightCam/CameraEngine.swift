@@ -48,6 +48,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var liveMatte: PersonMatte?
     private var reshape = TorsoReshapeSettings()
     private lazy var torsoTracker = TorsoTracker(captureQueue: queue)
+    private lazy var hipFollower = HipFollower(captureQueue: queue)
+    private var followedWaist: CGPoint?
     private var torsoTracking = TorsoTrackingStatus.off {
         didSet { if torsoTracking != oldValue { emit(.torsoTracking(torsoTracking)) } }
     }
@@ -173,9 +175,11 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     func setReshape(_ settings: TorsoReshapeSettings) {
         queue.async { [self] in
             let wasTracking = reshape.isTracking
+            let wasFollowing = reshape.isFollowingHips
             let changedMode = reshape.mode != settings.mode
             reshape = settings
-            if changedMode || wasTracking != settings.isTracking || settings.strength == 0 && torsoTracking == .unavailable {
+            if changedMode || wasTracking != settings.isTracking || wasFollowing != settings.isFollowingHips
+                || settings.strength == 0 && torsoTracking == .unavailable {
                 resetTorsoTracking()
             }
         }
@@ -251,12 +255,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
         if mode == .longExposure, activity == .saving || exposure?.deadline != nil { return }
         let reshapedImage: CIImage
-        if mode != .longExposure, reshape.strength > 0 {
+        if mode.supportsReshape, reshape.strength > 0 {
             switch reshape.mode {
             case .manual:
-                let result = TorsoWarp.applyManual(to: source, settings: reshape)
-                torsoTracking = result == nil ? .unavailable : .off
-                reshapedImage = result ?? source
+                reshapedImage = reshapeManually(source, pixels: pixels)
             case .tracking:
                 let (result, status) = torsoTracker.process(pixels, image: source, settings: reshape)
                 torsoTracking = status
@@ -268,6 +270,24 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         let matte = personMatte(for: look, image: reshapedImage, pixels: reshapedImage === source ? pixels : nil)
         let grainPhase = timestamp.isNumeric ? floor(timestamp.seconds.truncatingRemainder(dividingBy: 60) * 120) : 0
         publishFrame(look.apply(to: reshapedImage, personMatte: matte, grainPhase: grainPhase), timestamp: timestamp)
+    }
+
+    private func reshapeManually(_ image: CIImage, pixels: CVPixelBuffer) -> CIImage {
+        guard reshape.isFollowingHips else {
+            let result = TorsoWarp.applyManual(to: image, settings: reshape)
+            torsoTracking = result == nil ? .unavailable : .off
+            return result ?? image
+        }
+        guard TorsoWarp.isManualAvailable else {
+            torsoTracking = .unavailable
+            return image
+        }
+        let aspect = Double(image.extent.height / image.extent.width)
+        let update = hipFollower.update(pixels, aspect: aspect, settings: reshape.manual)
+        setFollowedWaist(update.center)
+        torsoTracking = update.status
+        guard let center = update.center else { return image }
+        return TorsoWarp.applyManual(to: image, settings: reshape, following: center, visibility: update.visibility) ?? image
     }
 
     func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
@@ -514,7 +534,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             let maximum = max(minimum, min(device.maxAvailableVideoZoomFactor, 15 * rawZoomAt1x))
             let clamped = min(max(rawZoom, minimum), maximum)
             if abs(clamped - device.videoZoomFactor) > device.videoZoomFactor * 0.14 {
-                if reshape.isTracking { resetTorsoTracking() }
+                if reshape.isTracking || reshape.isFollowingHips { resetTorsoTracking() }
                 liveMatte = nil
             }
             device.videoZoomFactor = clamped
@@ -537,6 +557,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         let captureLook = look
         let captureReshape = reshape
         let reference = captureReshape.isTracking ? torsoTracker.captureReference : nil
+        let hipReference = captureReshape.isFollowingHips ? hipFollower.captureReference : nil
         let capture = PhotoCapture { [weak self] result in
             guard let self = self else { return }
             self.queue.async { self.photoCapture = nil }
@@ -552,7 +573,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                     }
                     let reshaped: CIImage?
                     switch captureReshape.mode {
-                    case .manual: reshaped = TorsoWarp.applyManual(to: image, settings: captureReshape)
+                    case .manual:
+                        reshaped = captureReshape.isFollowingHips
+                            ? HipFollower.reshapePhoto(image, settings: captureReshape, reference: hipReference)
+                            : TorsoWarp.applyManual(to: image, settings: captureReshape)
                     case .tracking:
                         reshaped = TorsoTracker.reshapePhoto(image, settings: captureReshape, reference: reference)
                     }
@@ -826,7 +850,17 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     private func resetTorsoTracking() {
         torsoTracker.reset()
-        torsoTracking = mode != .longExposure && reshape.isTracking ? .searching : .off
+        hipFollower.reset()
+        setFollowedWaist(nil)
+        torsoTracking = mode.supportsReshape && (reshape.isTracking || reshape.isFollowingHips) ? .searching : .off
+    }
+
+    private func setFollowedWaist(_ center: CGPoint?) {
+        if let current = followedWaist, let center = center,
+           hypot(current.x - center.x, current.y - center.y) < 0.0018 { return }
+        guard followedWaist != center else { return }
+        followedWaist = center
+        emit(.followedWaist(center))
     }
 
     private func saved(_ message: String, error: Error?) {

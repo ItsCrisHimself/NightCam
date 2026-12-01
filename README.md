@@ -22,9 +22,11 @@ The **Studio** presets add cinematic color and glow (**Night City**), fluorescen
 
 ## Waist & Belly
 
-In Photo or Video, tap **Adjust**, raise **Waist & Belly**, and drag the target onto your waist. **Manual** holds the area in place. In **Front**, align the sides of your waist with both yellow marks. In **Belly left** or **Belly right**, center your waist on the cross and line up your belly edge with the yellow mark. Use the sliders icon to adjust **Width** and **Height**. Anything inside the manual area can move, including a hand or the background. The guide appears in the viewfinder.
+In Photo or Video, tap **Adjust**, raise **Waist & Belly**, and drag the target onto your waist. **Manual** holds the area in place by default. In **Front / back**, align the sides of your waist with both yellow marks. In **Belly left** or **Belly right**, center your waist on the cross and line up your belly edge with the yellow mark. Use the sliders icon to adjust **Width** and **Height**. Anything inside the manual area can move, including a hand or the background. The guide appears in the viewfinder.
 
-Choose **Auto** in the same menu to follow a torso with on-device Apple Vision. Frame your shoulders and hips for Auto. Both modes apply to the live preview and saved media. Set strength to **Off** to turn the effect off.
+Turn on **Follow hips** in **Manual** to move the target with your hips while using your chosen width, height, strength, and profile. **Front / back** is symmetric. Choose **Belly left** or **Belly right** if you want the effect concentrated toward that side of the preview. Drag the moving cross if you want to shift the target up, down, or sideways. The effect briefly holds its position and fades if your hips go out of view.
+
+Choose **Auto** in the same menu to follow the torso outline with on-device Apple Vision. Frame your shoulders and hips for Auto. Both modes apply to the live preview and saved media. Set strength to **Off** to turn the effect off.
 
 ## Build from Windows
 
