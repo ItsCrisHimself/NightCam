@@ -1,6 +1,39 @@
 import CoreImage
 import Vision
 
+struct PersonMatteFrame {
+    let image: CIImage
+    let pixels: CVPixelBuffer
+
+    func withSamples<Result>(_ read: (UnsafePointer<UInt8>, Int, Int, Int) -> Result) -> Result? {
+        guard CVPixelBufferLockBaseAddress(pixels, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixels) else { return nil }
+        return read(UnsafePointer(base.assumingMemoryBound(to: UInt8.self)), CVPixelBufferGetWidth(pixels),
+                    CVPixelBufferGetHeight(pixels), CVPixelBufferGetBytesPerRow(pixels))
+    }
+
+    var subjectBounds: CGRect? {
+        withSamples { base, width, height, stride -> CGRect? in
+            var left = width, right = -1, top = height, bottom = -1
+            for y in Swift.stride(from: 0, to: height, by: 4) {
+                for x in Swift.stride(from: 0, to: width, by: 4) where base[y * stride + x] >= 170 {
+                    left = min(left, x)
+                    right = max(right, x)
+                    top = min(top, y)
+                    bottom = max(bottom, y)
+                }
+            }
+            guard right >= left, bottom >= top else { return nil }
+            let extent = image.extent
+            let xScale = extent.width / CGFloat(width)
+            let yScale = extent.height / CGFloat(height)
+            return CGRect(x: extent.minX + CGFloat(left) * xScale, y: extent.maxY - CGFloat(bottom + 1) * yScale,
+                          width: CGFloat(right - left + 1) * xScale, height: CGFloat(bottom - top + 1) * yScale)
+        } ?? nil
+    }
+}
+
 final class PersonMatte {
     private let request = VNGeneratePersonSegmentationRequest()
     private let handler = VNSequenceRequestHandler()
@@ -10,7 +43,7 @@ final class PersonMatte {
         request.outputPixelFormat = kCVPixelFormatType_OneComponent8
     }
 
-    func mask(for image: CIImage, pixels: CVPixelBuffer? = nil) -> CIImage? {
+    func mask(for image: CIImage, pixels: CVPixelBuffer? = nil) -> PersonMatteFrame? {
         let extent = image.extent
         guard extent.width > 0, extent.height > 0 else { return nil }
 
@@ -25,13 +58,15 @@ final class PersonMatte {
             }
         } catch { return nil }
 
-        guard let pixels = request.results?.first?.pixelBuffer else { return nil }
+        guard let pixels = request.results?.first?.pixelBuffer,
+              CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_OneComponent8 else { return nil }
         let mask = CIImage(cvPixelBuffer: pixels, options: [.colorSpace: NSNull()])
         let scaleX = extent.width / mask.extent.width
         let scaleY = extent.height / mask.extent.height
         let transform = CGAffineTransform(a: scaleX, b: 0, c: 0, d: scaleY, tx: extent.minX, ty: extent.minY)
-        return mask.clampedToExtent()
+        let aligned = mask.clampedToExtent()
             .transformed(by: transform)
             .cropped(to: extent)
+        return PersonMatteFrame(image: aligned, pixels: pixels)
     }
 }

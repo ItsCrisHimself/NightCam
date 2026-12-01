@@ -3,6 +3,7 @@ import CoreImage
 enum CameraFilter: String, CaseIterable, Identifiable {
     case original = "Original"
     case stageTan = "Stage Tan"
+    case marbleStatue = "Marble Statue"
     case blackoutStudio = "Blackout Studio"
     case liquidChrome = "Liquid Chrome"
     case paparazziFlash = "Paparazzi Flash"
@@ -36,6 +37,7 @@ enum CameraFilter: String, CaseIterable, Identifiable {
     var studioStyle: StudioStyle? {
         switch self {
         case .stageTan: return .stageTan
+        case .marbleStatue: return .marbleStatue
         case .blackoutStudio: return .blackoutStudio
         case .liquidChrome: return .liquidChrome
         case .paparazziFlash: return .paparazziFlash
@@ -49,9 +51,9 @@ enum CameraFilter: String, CaseIterable, Identifiable {
         }
     }
 
-    func apply(to image: CIImage, effect: StudioTuning, personMatte: CIImage?, grainPhase: Double) -> CIImage {
+    func apply(to image: CIImage, effect: StudioTuning, personMatte: PersonMatteFrame?, grainPhase: Double) -> CIImage {
         switch self {
-        case .stageTan, .blackoutStudio, .liquidChrome, .paparazziFlash,
+        case .stageTan, .marbleStatue, .blackoutStudio, .liquidChrome, .paparazziFlash,
              .nightCity, .blacklight, .infraredFilm, .risograph, .hologram, .dreamglass:
             guard let style = studioStyle else { return image }
             return StudioLooks.apply(style, to: image, tuning: effect, personMatte: personMatte,
@@ -146,7 +148,7 @@ struct CameraLook {
         return apply(to: image, personMatte: matte)
     }
 
-    func apply(to image: CIImage, personMatte: CIImage?, grainPhase: Double = 0) -> CIImage {
+    func apply(to image: CIImage, personMatte: PersonMatteFrame?, grainPhase: Double = 0) -> CIImage {
         let extent = image.extent
         var output = image
         if filter != .original, tuning.intensity > 0 {

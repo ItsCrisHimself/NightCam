@@ -10,6 +10,8 @@ Switch to **LiDAR** for a live rear depth view on a supported iPhone. In **Adjus
 
 The display covers up to about 5 m in favorable conditions. Missing or out-of-range depth stays dark in **Depth** and uncolored in **Overlay**. Move closer and sweep across large objects in sections. This mode records the depth visualization as a video.
 
+In **LiDAR → Adjust**, choose **Lines** for repeating depth contours or **Sweep** for a moving band that follows the detected range of your body. Both show your regular camera image and use depth returns where the app sees a person. Set line spacing and thickness, or sweep speed and width, and choose an overlay strength. Pick **Stage Tan** in the filter menu to use it under either effect. These views record to Photos with audio.
+
 ## Filters
 
 Open **Adjust** and choose **Anime**, **Anime Negative**, **Neon Ink**, **Soft Portrait**, or a classic preset. Tap **Tune** to set the filter strength, saturation, contrast, warmth, and exposure. Tuning also works with **Original**. The live preview shows the look applied to saved photos and video.
@@ -19,6 +21,8 @@ The **Studio** presets add cinematic color and glow (**Night City**), fluorescen
 **Blackout Studio** darkens the room around you. Set **Room visibility** to zero for a black background. **Liquid Chrome** gives you a metallic finish in silver, gold, or blue steel. Both follow people in the frame using on-device Vision. **Paparazzi Flash** adds the look of direct flash and adjustable grain.
 
 **Stage Tan** is for posing. In **Tune → Effect**, set **Tan depth**, choose **Golden**, **Bronze**, or **Deep**, and adjust **Definition** and **Sheen** separately. It targets visible skin and enhances the highlights and shadows already in the shot. Try light from the side or above to bring out more definition.
+
+Use **Vascular Detail** under Stage Tan to bring out fine lines already visible on skin. Adjust it separately from **Definition**, which works on broader contours. **Marble Statue** uses the actual pose and shading for a stone finish. Adjust **Stone tone** from ivory to dark marble and set **Relief** and **Veining**.
 
 ## Waist & Belly
 

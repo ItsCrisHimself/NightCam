@@ -20,3 +20,19 @@ using namespace metal;
     const float3 textured = depthColor * (0.48f + 0.43f * sqrt(clamp(luma, 0.0f, 1.0f))) + rgb * 0.24f;
     return float4(overlay > 0.5f ? textured : depthColor, 1.0f);
 }
+
+[[stitchable]] float4 lidarBodyEffect(coreimage::sample_t video, coreimage::sample_t depth,
+                                      coreimage::sample_t person, float4 controls, float sensorLimit) {
+    const float coverage = smoothstep(0.30f, 0.80f, person.r) * smoothstep(0.54f, 0.93f, depth.g);
+    if (coverage <= 0.0f) { return video; }
+    const float meters = depth.r / depth.g * sensorLimit;
+    const bool sweeping = controls.x > 0.5f;
+    const float distance = sweeping ? abs(meters - controls.y)
+        : abs(fract(meters / controls.y + 0.5f) - 0.5f) * controls.y;
+    const float halfWidth = controls.z;
+    const float core = 1.0f - smoothstep(halfWidth * 0.32f, halfWidth, distance);
+    const float halo = 1.0f - smoothstep(halfWidth * 0.48f, halfWidth * 1.6f, distance);
+    const float3 tint = sweeping ? float3(0.28f, 0.84f, 0.98f) : float3(0.22f, 0.91f, 0.73f);
+    const float3 light = mix(tint * tint, float3(0.82f, 0.98f, 1.0f), core * 0.55f) * video.a;
+    return float4(mix(video.rgb, light, coverage * controls.w * (core * 0.68f + halo * 0.32f)), video.a);
+}

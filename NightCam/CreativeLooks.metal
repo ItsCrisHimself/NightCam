@@ -247,7 +247,7 @@ static float stageSkinKey(float3 color) {
 
 [[stitchable]] float4 stageTanLook(coreimage::sample_t image, coreimage::sample_t closeImage,
                                    coreimage::sample_t broadImage, coreimage::sample_t matte,
-                                   float3 settings, float4 pigment) {
+                                   coreimage::sample_t fineImage, float4 settings, float4 pigment) {
     const float person = studioPersonAlpha(matte);
     if (person <= 0.0f) { return image; }
 
@@ -270,6 +270,13 @@ static float stageSkinKey(float3 color) {
     const float relief = band / max(broadLuma, 0.16f);
     const float definition = clamp(relief * 1.85f, -0.34f, 0.36f)
         * smoothstep(0.008f, 0.036f, abs(band)) * settings.y * surface;
+    float fineContrast = 0.0f;
+    if (settings.w > 0.0f) {
+        const float groove = closeLuma - lookedLuma(displayColor(fineImage));
+        const float isolated = smoothstep(0.004f, 0.025f, groove) * (1.0f - smoothstep(0.07f, 0.15f, groove));
+        fineContrast = clamp(groove / max(closeLuma, 0.13f), 0.0f, 0.14f)
+            * isolated * settings.w * surface * 1.16f;
+    }
 
     const float highlightProtection = smoothstep(0.67f, 0.97f, luma);
     const float tan = settings.x * (0.43f + 0.57f * smoothstep(0.075f, 0.43f, closeLuma))
@@ -278,11 +285,52 @@ static float stageSkinKey(float3 color) {
     const float tannedLuma = luma * dim;
     const float3 tanChroma = (pigment.rgb - lookedLuma(pigment.rgb)) * (0.34f + 0.45f * tannedLuma);
     const float3 chroma = mix((base - luma) * dim, tanChroma, tan * 0.61f);
-    const float3 shaded = float3(tannedLuma * (1.0f + definition)) + chroma;
+    const float3 shaded = float3(tannedLuma * (1.0f + definition - fineContrast)) + chroma;
 
     const float localPeak = (luma - broadLuma) / max(broadLuma, 0.16f);
     const float sheen = (0.78f * smoothstep(0.06f, 0.43f, localPeak) + 0.22f * smoothstep(0.54f, 0.90f, luma))
         * smoothstep(0.14f, 0.48f, luma) * settings.z * surface;
     const float3 finished = mix(shaded, float3(1.0f, 0.95f, 0.87f), sheen * 0.42f);
     return mix(image, lookOutput(finished, image.a), coverage);
+}
+
+static float marbleHash(float2 cell) {
+    return fract(sin(dot(cell, float2(127.1f, 311.7f))) * 43758.547f);
+}
+
+static float marbleNoise(float2 position) {
+    const float2 cell = floor(position);
+    const float2 offset = fract(position);
+    const float2 weight = offset * offset * (3.0f - 2.0f * offset);
+    const float bottom = mix(marbleHash(cell), marbleHash(cell + float2(1, 0)), weight.x);
+    const float top = mix(marbleHash(cell + float2(0, 1)), marbleHash(cell + float2(1, 1)), weight.x);
+    return mix(bottom, top, weight.y);
+}
+
+[[stitchable]] float4 marbleStatueLook(coreimage::sample_t image, coreimage::sample_t softImage,
+                                        coreimage::sample_t matte, float3 settings, float3 subject,
+                                        coreimage::destination destination) {
+    const float coverage = studioPersonAlpha(matte);
+    if (coverage <= 0.0f) { return image; }
+    const float luma = lookedLuma(displayColor(image));
+    const float soft = lookedLuma(displayColor(softImage));
+    const float shape = pow(clamp(mix(soft, luma, 0.68f), 0.0f, 1.0f), mix(0.78f, 1.35f, settings.x));
+    const float relief = clamp(luma - soft, -0.09f, 0.09f) * (0.36f + settings.x * 0.77f);
+    const float3 ivory = float3(0.98f, 0.96f, 0.92f) * (0.26f + 0.74f * shape);
+    const float3 graphite = float3(0.75f, 0.80f, 0.86f) * (0.026f + 0.65f * shape);
+    float3 stone = mix(ivory, graphite, settings.y) + relief;
+
+    if (settings.z > 0.0f) {
+        const float2 p = (destination.coord() - subject.xy) / subject.z;
+        const float fold = marbleNoise(p * 4.7f + float2(7.1f, 2.4f));
+        const float grain = marbleNoise(p * 22.0f + float2(0.0f, 4.0f));
+        const float route = p.x * 0.72f + p.y * 1.07f + fold * 0.39f + grain * 0.039f;
+        const float seam = abs(sin(25.0f * route));
+        const float core = 1.0f - smoothstep(0.025f, 0.15f, seam);
+        const float rim = 1.0f - smoothstep(0.13f, 0.49f, seam);
+        const float veins = (0.73f * core + 0.27f * rim) * (0.22f + 0.78f * grain);
+        const float3 mineral = mix(float3(-0.34f, -0.30f, -0.26f), float3(0.38f, 0.37f, 0.32f), settings.y);
+        stone += mineral * veins * settings.z * (0.48f + 0.52f * shape);
+    }
+    return mix(image, lookOutput(stone, image.a), coverage);
 }

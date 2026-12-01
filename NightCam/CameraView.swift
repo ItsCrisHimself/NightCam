@@ -90,7 +90,7 @@ struct CameraView: View {
             VStack(spacing: 6) {
                 header
                 if !viewOnly || camera.notice?.isError == true { viewfinderStatus }
-                if !viewOnly, camera.mode == .lidar, canEditEffects { depthReadout }
+                if !viewOnly, showsDepthReadout { depthReadout }
                 if let alignmentHint = alignmentHint {
                     Text(alignmentHint)
                         .font(.footnote.weight(.semibold))
@@ -174,7 +174,7 @@ struct CameraView: View {
                 if showsManualGuide {
                     manualGuide(in: geometry.size)
                 }
-                if !viewOnly, camera.mode == .lidar, canEditEffects {
+                if !viewOnly, showsDepthReadout {
                     Image(systemName: "scope")
                         .font(.system(size: 22, weight: .medium))
                         .foregroundStyle(.white)
@@ -359,7 +359,7 @@ struct CameraView: View {
     private var controls: some View {
         VStack(spacing: 5) {
             if showAdjustments { adjustmentPanel }
-            if camera.mode == .lidar, canEditEffects { depthLegend }
+            if showsDepthReadout { depthLegend }
             if camera.mode != .lidar, !camera.info.front, !camera.info.lenses.isEmpty { lensControls }
             modeControls
             shutterRow
@@ -401,6 +401,10 @@ struct CameraView: View {
             .accessibilityValue(depthReadoutText)
     }
 
+    private var showsDepthReadout: Bool {
+        camera.mode == .lidar && canEditEffects && !camera.lidar.display.isBodyEffect
+    }
+
     private var depthReadoutText: String {
         switch camera.depthReading {
         case .waiting: return "Waiting for LiDAR"
@@ -434,19 +438,46 @@ struct CameraView: View {
                 ForEach(LidarDisplay.allCases) { display in Text(display.rawValue).tag(display) }
             }
             .pickerStyle(.segmented)
-            HStack(spacing: 10) {
-                Text("Color range").font(.subheadline.weight(.medium))
-                Picker("Depth color range", selection: $camera.lidar.range) {
-                    ForEach(LidarSettings.ranges, id: \.self) { range in Text("\(range) m").tag(range) }
+            if camera.lidar.display.isBodyEffect {
+                HStack(spacing: 8) {
+                    filterPicker
+                    tuneButton
                 }
-                .pickerStyle(.segmented)
+                .buttonStyle(.plain)
+                if showLookOptions { lookOptions }
+                else { lidarBodyControls }
+            } else {
+                HStack(spacing: 10) {
+                    Text("Color range").font(.subheadline.weight(.medium))
+                    Picker("Depth color range", selection: $camera.lidar.range) {
+                        ForEach(LidarSettings.ranges, id: \.self) { range in Text("\(range) m").tag(range) }
+                    }
+                    .pickerStyle(.segmented)
+                }
+                Toggle("Smooth depth", isOn: $camera.lidar.smooth)
+                    .font(.subheadline.weight(.medium))
+                    .tint(accent)
+                    .disabled(camera.activity != .ready)
             }
-            Toggle("Smooth depth", isOn: $camera.lidar.smooth)
-                .font(.subheadline.weight(.medium))
-                .tint(accent)
-                .disabled(camera.activity != .ready)
         }
         .disabled(!canEditEffects)
+    }
+
+    private var lidarBodyControls: some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 12) {
+                if camera.lidar.display == .lines {
+                    lookSlider("Line spacing", value: $camera.lidar.lineSpacing, range: 0...1)
+                    lookSlider("Line thickness", value: $camera.lidar.lineThickness, range: 0...1)
+                } else {
+                    lookSlider("Sweep speed", value: $camera.lidar.sweepSpeed, range: 0...1)
+                    lookSlider("Band width", value: $camera.lidar.sweepWidth, range: 0...1)
+                }
+            }
+            lookSlider("Overlay strength", value: $camera.lidar.effectOpacity, range: 0...1)
+        }
+        .tint(accent)
+        .padding(.horizontal, 7)
     }
 
     private var modeControls: some View {
@@ -561,41 +592,49 @@ struct CameraView: View {
     private var effectsControls: some View {
         HStack(spacing: 8) {
             VStack(spacing: 4) {
-                Menu {
-                    Picker("Filter", selection: filterSelection) {
-                        Text(CameraFilter.original.rawValue).tag(CameraFilter.original)
-                        Section("Studio") {
-                            ForEach(CameraFilter.studio) { Text($0.rawValue).tag($0) }
-                        }
-                        Section("Creative") {
-                            ForEach(CameraFilter.creative) { Text($0.rawValue).tag($0) }
-                        }
-                        Section("Classic") {
-                            ForEach(CameraFilter.classic) { Text($0.rawValue).tag($0) }
-                        }
-                    }
-                } label: {
-                    effectLabel(camera.look.filter.rawValue, selected: !camera.look.isNeutral)
-                }
-                .accessibilityLabel("Filter")
-                .accessibilityValue(camera.look.filter.rawValue)
-                Button {
-                    showLookOptions.toggle()
-                    if showLookOptions { showReshapeOptions = false }
-                } label: {
-                    Label("Tune", systemImage: "dial.medium")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(showLookOptions ? accent : .white)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(panel, in: RoundedRectangle(cornerRadius: 10))
-                }
-                .accessibilityHint(showLookOptions ? "Hides filter sliders" : "Shows filter sliders")
+                filterPicker
+                tuneButton
             }
             .frame(maxWidth: camera.mode.supportsReshape ? 158 : .infinity)
             if camera.mode.supportsReshape { reshapeControls }
         }
         .buttonStyle(.plain)
         .disabled(!canEditEffects)
+    }
+
+    private var filterPicker: some View {
+        Menu {
+            Picker("Filter", selection: filterSelection) {
+                Text(CameraFilter.original.rawValue).tag(CameraFilter.original)
+                Section("Studio") {
+                    ForEach(CameraFilter.studio) { Text($0.rawValue).tag($0) }
+                }
+                Section("Creative") {
+                    ForEach(CameraFilter.creative) { Text($0.rawValue).tag($0) }
+                }
+                Section("Classic") {
+                    ForEach(CameraFilter.classic) { Text($0.rawValue).tag($0) }
+                }
+            }
+        } label: {
+            effectLabel(camera.look.filter.rawValue, selected: !camera.look.isNeutral)
+        }
+        .accessibilityLabel("Filter")
+        .accessibilityValue(camera.look.filter.rawValue)
+    }
+
+    private var tuneButton: some View {
+        Button {
+            showLookOptions.toggle()
+            if showLookOptions { showReshapeOptions = false }
+        } label: {
+            Label("Tune", systemImage: "dial.medium")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(showLookOptions ? accent : .white)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(panel, in: RoundedRectangle(cornerRadius: 10))
+        }
+        .accessibilityHint(showLookOptions ? "Hides filter sliders" : "Shows filter sliders")
     }
 
     private var filterSelection: Binding<CameraFilter> {
@@ -667,6 +706,9 @@ struct CameraView: View {
                     lookSlider(labels.detail, value: $camera.look.effectTuning.detail, range: 0...1)
                 }
                 resetLookButton("Reset effect") { camera.look.effectTuning = style.defaultTuning }
+            }
+            if style == .stageTan {
+                lookSlider("Vascular Detail", value: $camera.look.effectTuning.vascularDetail, range: 0...1)
             }
         }
     }

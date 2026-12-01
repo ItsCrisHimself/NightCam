@@ -38,6 +38,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var audioSettings: [String: Any]?
     private var depthSynchronizer: AVCaptureDataOutputSynchronizer?
     private var lidar = LidarSettings()
+    private let lidarBodyEffects = LidarBodyEffects()
     private var lastDepthFrame = 0.0
     private var nextDepthReading = 0.0
     private var depthReading = LidarReading.waiting {
@@ -159,14 +160,17 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     func setLook(_ look: CameraLook) {
         queue.async { [self] in
             self.look = look
-            if !look.needsPersonMatte { liveMatte = nil }
+            if !look.needsPersonMatte, !(mode == .lidar && lidar.display.isBodyEffect) { liveMatte = nil }
         }
     }
 
     func setLidar(_ settings: LidarSettings) {
         queue.async { [self] in
-            if mode == .lidar, lidar.smooth != settings.smooth, depthSynchronizer != nil {
-                depthOutput.isFilteringEnabled = settings.smooth
+            if mode == .lidar, depthSynchronizer != nil {
+                if lidar.filtersDepth != settings.filtersDepth {
+                    depthOutput.isFilteringEnabled = settings.filtersDepth
+                }
+                if lidar.display != settings.display { resetDepthReading() }
             }
             lidar = settings
         }
@@ -268,8 +272,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             reshapedImage = source
         }
         let matte = personMatte(for: look, image: reshapedImage, pixels: reshapedImage === source ? pixels : nil)
-        let grainPhase = timestamp.isNumeric ? floor(timestamp.seconds.truncatingRemainder(dividingBy: 60) * 120) : 0
-        publishFrame(look.apply(to: reshapedImage, personMatte: matte, grainPhase: grainPhase), timestamp: timestamp)
+        publishFrame(look.apply(to: reshapedImage, personMatte: matte, grainPhase: grainPhase(at: timestamp)), timestamp: timestamp)
     }
 
     private func reshapeManually(_ image: CIImage, pixels: CVPixelBuffer) -> CIImage {
@@ -296,8 +299,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
               !session.isInterrupted else { return }
         let now = ProcessInfo.processInfo.systemUptime
         guard let video = synchronizedDataCollection.synchronizedData(for: videoOutput) as? AVCaptureSynchronizedSampleBufferData,
-              let depth = synchronizedDataCollection.synchronizedData(for: depthOutput) as? AVCaptureSynchronizedDepthData,
-              !video.sampleBufferWasDropped, !depth.depthDataWasDropped,
+              !video.sampleBufferWasDropped,
               let pixels = CMSampleBufferGetImageBuffer(video.sampleBuffer) else {
             if now - lastDepthFrame > 0.6 { depthReading = .waiting }
             return
@@ -306,8 +308,24 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         let portrait = source.extent.width > source.extent.height ? source.oriented(.right) : source
         let bounds = portrait.extent
         let cameraImage = portrait.transformed(by: CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
+        let timestamp = CMSampleBufferGetPresentationTimeStamp(video.sampleBuffer)
+        let synchronizedDepth = synchronizedDataCollection.synchronizedData(for: depthOutput) as? AVCaptureSynchronizedDepthData
+        let depth: AVDepthData? = synchronizedDepth.flatMap { $0.depthDataWasDropped ? nil : $0.depthData }
+        if lidar.display.isBodyEffect {
+            let matte = personMatte(for: look, image: cameraImage, pixels: portrait === source ? pixels : nil,
+                                    required: depth != nil && lidar.effectOpacity > 0)
+            let base = look.apply(to: cameraImage, personMatte: matte, grainPhase: grainPhase(at: timestamp))
+            let rendered = depth.map { lidarBodyEffects.render($0, video: base, person: matte, settings: lidar, at: now) } ?? base
+            updateFrameSize(cameraImage.extent.size)
+            publishFrame(rendered, timestamp: timestamp)
+            return
+        }
+        guard let depth = depth else {
+            if now - lastDepthFrame > 0.6 { depthReading = .waiting }
+            return
+        }
         let readsDistance = now >= nextDepthReading
-        guard let rendered = LidarRenderer.render(depth.depthData, video: cameraImage, settings: lidar,
+        guard let rendered = LidarRenderer.render(depth, video: cameraImage, settings: lidar,
                                                    readsDistance: readsDistance) else { return }
         lastDepthFrame = now
         if readsDistance {
@@ -315,7 +333,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             depthReading = rendered.reading
         }
         updateFrameSize(cameraImage.extent.size)
-        publishFrame(rendered.image, timestamp: CMSampleBufferGetPresentationTimeStamp(video.sampleBuffer))
+        publishFrame(rendered.image, timestamp: timestamp)
     }
 
     private func updateFrameSize(_ size: CGSize) {
@@ -328,13 +346,19 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         lastDepthFrame = 0
         nextDepthReading = 0
         depthReading = .waiting
+        lidarBodyEffects.reset()
     }
 
-    private func personMatte(for look: CameraLook, image: CIImage, pixels: CVPixelBuffer? = nil) -> CIImage? {
-        guard look.needsPersonMatte else { return nil }
+    private func personMatte(for look: CameraLook, image: CIImage, pixels: CVPixelBuffer? = nil,
+                             required: Bool = false) -> PersonMatteFrame? {
+        guard required || look.needsPersonMatte else { return nil }
         let matte = liveMatte ?? PersonMatte(quality: .balanced)
         liveMatte = matte
         return matte.mask(for: image, pixels: pixels)
+    }
+
+    private func grainPhase(at timestamp: CMTime) -> Double {
+        timestamp.isNumeric ? floor(timestamp.seconds.truncatingRemainder(dividingBy: 60) * 120) : 0
     }
 
     private func publishFrame(_ image: CIImage, timestamp: CMTime) {
@@ -488,7 +512,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         if mode == .lidar {
             guard session.canAddOutput(depthOutput) else { throw CameraFailure.lidarUnavailable }
             session.addOutput(depthOutput)
-            depthOutput.isFilteringEnabled = lidar.smooth
+            depthOutput.isFilteringEnabled = lidar.filtersDepth
             depthOutput.alwaysDiscardsLateDepthData = true
             orient(depthOutput.connection(with: .depthData), mirrored: false)
             let synchronizer = AVCaptureDataOutputSynchronizer(dataOutputs: [depthOutput, videoOutput])

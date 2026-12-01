@@ -11,6 +11,7 @@ enum StudioStyle: Int {
     case liquidChrome = 7
     case paparazziFlash = 8
     case stageTan = 9
+    case marbleStatue = 10
 
     var controls: (amount: String, palette: String, detail: String) {
         switch self {
@@ -24,10 +25,11 @@ enum StudioStyle: Int {
         case .liquidChrome: return ("Shine", "Metal", "Surface detail")
         case .paparazziFlash: return ("Flash strength", "Shadow depth", "Grain")
         case .stageTan: return ("Tan depth", "Sheen", "Definition")
+        case .marbleStatue: return ("Relief", "Stone tone", "Veining")
         }
     }
 
-    var usesPersonMatte: Bool { self == .stageTan || self == .blackoutStudio || self == .liquidChrome }
+    var usesPersonMatte: Bool { self == .stageTan || self == .marbleStatue || self == .blackoutStudio || self == .liquidChrome }
 
     var defaultTuning: StudioTuning {
         switch self {
@@ -35,6 +37,7 @@ enum StudioStyle: Int {
         case .liquidChrome: return StudioTuning(amount: 0.75, detail: 0.50)
         case .paparazziFlash: return StudioTuning(amount: 0.75, palette: 0.60, detail: 0.40)
         case .stageTan: return StudioTuning(amount: 0.55, palette: 0.25, detail: 0.70)
+        case .marbleStatue: return StudioTuning(amount: 0.65, palette: 0, detail: 0.35)
         default: return StudioTuning()
         }
     }
@@ -74,6 +77,7 @@ struct StudioTuning {
     var detail = 0.50
     var metalFinish = MetalFinish.silver
     var tanTone = TanTone.bronze
+    var vascularDetail = 0.0
 }
 
 enum StudioLooks {
@@ -83,9 +87,10 @@ enum StudioLooks {
     private static let chromeKernel = makeKernel("liquidChromeLook")
     private static let flashKernel = makeKernel("paparazziFlashLook")
     private static let stageTanKernel = makeKernel("stageTanLook")
+    private static let marbleKernel = makeKernel("marbleStatueLook")
 
     static func apply(_ style: StudioStyle, to image: CIImage, tuning: StudioTuning,
-                      personMatte: CIImage?, grainPhase: Double) -> CIImage {
+                      personMatte: PersonMatteFrame?, grainPhase: Double) -> CIImage {
         let extent = image.extent
         let shortSide = min(extent.width, extent.height)
         guard shortSide > 0 else { return image }
@@ -108,11 +113,11 @@ enum StudioLooks {
         case .infraredFilm, .risograph:
             break
         case .blackoutStudio:
-            guard let matte = personMatte else { return image }
+            guard let matte = personMatte?.image else { return image }
             let settings = CIVector(x: CGFloat(tuning.amount), y: CGFloat(tuning.palette), z: CGFloat(tuning.detail))
             return blackoutKernel?.apply(extent: extent, arguments: [image, matte, settings]) ?? image
         case .liquidChrome:
-            guard let matte = personMatte, let chromeKernel = chromeKernel else { return image }
+            guard let matte = personMatte?.image, let chromeKernel = chromeKernel else { return image }
             let surface = blur(image, fraction: 0.0035)
             return chromeKernel.apply(extent: extent, arguments: [image, surface, matte, tuning.metalFinish.tint,
                                                                   tuning.amount, tuning.detail]) ?? image
@@ -122,13 +127,21 @@ enum StudioLooks {
             let frame = CIVector(x: extent.minX, y: extent.minY, z: extent.width, w: extent.height)
             return flashKernel?.apply(extent: extent, arguments: [image, settings, frame]) ?? image
         case .stageTan:
-            guard let matte = personMatte, let kernel = stageTanKernel,
-                  tuning.amount > 0 || tuning.palette > 0 || tuning.detail > 0 else { return image }
+            guard let matte = personMatte?.image, let kernel = stageTanKernel,
+                  tuning.amount > 0 || tuning.palette > 0 || tuning.detail > 0 || tuning.vascularDetail > 0 else { return image }
             let close = blur(image, fraction: 0.0055)
             let broad = blur(image, fraction: 0.033)
-            let settings = CIVector(x: CGFloat(tuning.amount), y: CGFloat(tuning.detail), z: CGFloat(tuning.palette))
-            return kernel.apply(extent: extent, arguments: [image, close, broad, matte, settings, tuning.tanTone.pigment])
-                ?? image
+            let fine = tuning.vascularDetail > 0 ? blur(image, fraction: 0.0013, maximumDimension: 1600) : close
+            let settings = CIVector(x: CGFloat(tuning.amount), y: CGFloat(tuning.detail),
+                                    z: CGFloat(tuning.palette), w: CGFloat(tuning.vascularDetail))
+            return kernel.apply(extent: extent, arguments: [image, close, broad, matte, fine, settings,
+                                                            tuning.tanTone.pigment]) ?? image
+        case .marbleStatue:
+            guard let matte = personMatte, let bounds = matte.subjectBounds else { return image }
+            let soft = blur(image, fraction: 0.004)
+            let settings = CIVector(x: CGFloat(tuning.amount), y: CGFloat(tuning.palette), z: CGFloat(tuning.detail))
+            let subject = CIVector(x: bounds.midX, y: bounds.minY, z: max(bounds.height, shortSide * 0.32))
+            return marbleKernel?.apply(extent: extent, arguments: [image, soft, matte.image, settings, subject]) ?? image
         }
 
         let settings = CIVector(x: CGFloat(style.rawValue), y: CGFloat(tuning.amount),
@@ -141,9 +154,10 @@ enum StudioLooks {
         blur(image, fraction: spread, threshold: style == .dreamglass ? 0.46 : 0.34)
     }
 
-    private static func blur(_ image: CIImage, fraction: Double, threshold: Double? = nil) -> CIImage {
+    private static func blur(_ image: CIImage, fraction: Double, threshold: Double? = nil,
+                             maximumDimension: CGFloat = 720) -> CIImage {
         let extent = image.extent
-        let scale = min(1, 720 / max(extent.width, extent.height))
+        let scale = min(1, maximumDimension / max(extent.width, extent.height))
         let reduced = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let source: CIImage
         if let threshold = threshold {
