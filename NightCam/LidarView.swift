@@ -42,6 +42,7 @@ enum LidarReading: Equatable {
 
 enum LidarFormats {
     static func configure(_ device: AVCaptureDevice) throws {
+        let rear = device.position == .back
         var candidates = [(video: AVCaptureDevice.Format, depth: AVCaptureDevice.Format, score: Int)]()
         for video in device.formats {
             let dimensions = CMVideoFormatDescriptionGetDimensions(video.formatDescription)
@@ -54,7 +55,19 @@ enum LidarFormats {
                 let type = CMFormatDescriptionGetMediaSubType(depth.formatDescription)
                 guard type == kCVPixelFormatType_DepthFloat16 || type == kCVPixelFormatType_DepthFloat32 else { continue }
                 let map = CMVideoFormatDescriptionGetDimensions(depth.formatDescription)
-                let score = Int(map.width) * Int(map.height) * 128 + videoScore
+                let pixels = Int(map.width) * Int(map.height)
+                let score: Int
+                if rear {
+                    // The rear LiDAR's depth is worked out together with the color camera. A large
+                    // color format starves that work and depth only arrives every few seconds, so the
+                    // color format is chosen first, as in Apple's LiDAR sample, then the densest depth
+                    // that streams at video speed.
+                    let streams = depth.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 24 }
+                    score = (streams ? 1_000_000_000 : 0) + videoScore * 1_000_000 + pixels
+                } else {
+                    // The front TrueDepth camera keeps its densest depth map.
+                    score = pixels * 128 + videoScore
+                }
                 candidates.append((video, depth, score))
             }
         }
@@ -63,6 +76,10 @@ enum LidarFormats {
         defer { device.unlockForConfiguration() }
         device.activeFormat = selected.video
         device.activeDepthDataFormat = selected.depth
+        // Faster than 30 fps only adds load that delays depth.
+        if rear, selected.video.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= 30 && $0.maxFrameRate >= 30 }) {
+            device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+        }
     }
 }
 

@@ -1063,6 +1063,11 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             } else {
                 device.activeVideoMinFrameDuration = .invalid
                 device.activeVideoMaxFrameDuration = .invalid
+                if mode == .lidar, device.position == .back, device.activeFormat.videoSupportedFrameRateRanges.contains(where: {
+                    $0.minFrameRate <= 30 && $0.maxFrameRate >= 30
+                }) {
+                    device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+                }
             }
             pressureThrottled = strained
             Diagnostics.step(strained ? "slowing the camera because the phone is warm" : "restoring the camera frame rate")
