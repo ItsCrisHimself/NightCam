@@ -19,7 +19,9 @@ struct LidarSettings {
 
     var display = LidarDisplay.depth
     var range = 0
-    var relief = 0.5
+    var relief = 0.4
+    var smoothing = 0.5
+    var detail = 0.4
     var smooth = false
     var lineSpacing = 0.35
     var lineThickness = 0.30
@@ -169,6 +171,9 @@ final class LidarDepthView {
     private static let histogramStep: Float = 0.01
     private var span: (near: Float, far: Float)?
     private var lastTime: Double?
+    private var weighted = [Float]()
+    private var weights = [Float]()
+    private var scratch = [Float]()
 
     static var isAvailable: Bool { kernel != nil }
 
@@ -181,58 +186,101 @@ final class LidarDepthView {
                 at time: Double) -> (image: CIImage, reading: LidarReading)? {
         let width = depth.width
         let height = depth.height
+        let count = width * height
         guard width > 0, height > 0, video.extent.width > 0, video.extent.height > 0,
               let kernel = Self.kernel else { return nil }
 
         let fixedRange = settings.range > 0
         let (near, far) = colorSpan(depth, settings: settings, at: time)
         let inverseSpan = 1 / max(far - near, 0.05)
-        let relief = Float(0.6 + settings.relief * 4.4)
+        // 1.0 is true-to-life shading; higher exaggerates shape.
+        let relief = Float(0.35 + settings.relief * 1.6)
         // Light from the upper left, toward the camera. Rows run downward, so up is negative y.
         let lightLength: Float = (0.45 * 0.45 + 0.6 * 0.6 + 1).squareRoot()
         let lightX: Float = -0.45 / lightLength
         let lightY: Float = -0.6 / lightLength
         let lightZ: Float = -1 / lightLength
+
+        // Smooth the surface before lighting it. The sensors' depth has a fine ripple that
+        // shading would otherwise turn into a water-like pattern. Radius scales with resolution.
+        let radius = max(1, Int(((1 + settings.smoothing * 5) * Double(width) / 480).rounded()))
+        if weighted.count != count {
+            weighted = [Float](repeating: 0, count: count)
+            weights = [Float](repeating: 0, count: count)
+            scratch = [Float](repeating: 0, count: count)
+        }
+        depth.meters.withUnsafeBufferPointer { meters in
+            weighted.withUnsafeMutableBufferPointer { sums in
+                weights.withUnsafeMutableBufferPointer { totals in
+                    for index in 0..<count {
+                        let value = meters[index]
+                        sums[index] = value
+                        totals[index] = value > 0 ? 1 : 0
+                    }
+                }
+            }
+        }
+        for _ in 0..<2 {
+            Self.boxBlur(&weighted, scratch: &scratch, width: width, height: height, radius: radius)
+            Self.boxBlur(&weights, scratch: &scratch, width: width, height: height, radius: radius)
+        }
+
         let sampleStride = MemoryLayout<Float>.stride * 4
         var distances = [Float]()
-        var values = Data(count: width * height * sampleStride)
+        var values = Data(count: count * sampleStride)
         values.withUnsafeMutableBytes { bytes in
             let output = bytes.bindMemory(to: Float.self)
             depth.meters.withUnsafeBufferPointer { meters in
-                for y in 0..<height {
-                    let above = max(y - 2, 0)
-                    let below = min(y + 2, height - 1)
-                    let up = max(y - 1, 0)
-                    let down = min(y + 1, height - 1)
-                    for x in 0..<width {
-                        let index = (y * width + x) * 4
-                        output[index + 3] = 1
-                        let center = meters[y * width + x]
-                        guard center > 0 else { continue }
-                        if readsDistance, abs(y - height / 2) <= 2, abs(x - width / 2) <= 2 { distances.append(center) }
-                        if fixedRange, center > far { continue }
-                        let left = max(x - 2, 0)
-                        let right = min(x + 2, width - 1)
-                        let slopeX = DepthMath.slope(center, before: meters[y * width + left], beforeGap: x - left,
-                                                     after: meters[y * width + right], afterGap: right - x)
-                        let slopeY = DepthMath.slope(center, before: meters[above * width + x], beforeGap: y - above,
-                                                     after: meters[below * width + x], afterGap: below - y)
-                        // One depth sample covers roughly distance / width meters across the frame.
-                        let footprint = center / Float(width)
-                        let gradientX = slopeX / footprint * relief
-                        let gradientY = slopeY / footprint * relief
-                        let length = (gradientX * gradientX + gradientY * gradientY + 1).squareRoot()
-                        var light = max(0, (gradientX * lightX + gradientY * lightY - lightZ) / length)
-                        // Outline the near side of a depth edge, such as fingers against a wall.
-                        let jump = max(Float(0.04), center * 0.04)
-                        if meters[y * width + max(x - 1, 0)] - center > jump
-                            || meters[y * width + min(x + 1, width - 1)] - center > jump
-                            || meters[up * width + x] - center > jump || meters[down * width + x] - center > jump {
-                            light *= 0.25
+                weighted.withUnsafeMutableBufferPointer { sums in
+                    weights.withUnsafeBufferPointer { totals in
+                        // Turn the sums into a smoothed surface, keeping raw depth where smoothing
+                        // would blur across an edge (a face against a wall).
+                        for index in 0..<count {
+                            let raw = meters[index]
+                            guard raw > 0 else { sums[index] = 0; continue }
+                            let smooth = totals[index] > 0.05 ? sums[index] / totals[index] : raw
+                            sums[index] = abs(smooth - raw) < max(Float(0.012), raw * 0.035) ? smooth : raw
                         }
-                        output[index] = min(1, max(0, (center - near) * inverseSpan))
-                        output[index + 1] = 1
-                        output[index + 2] = light
+                    }
+                    let surface = UnsafeBufferPointer(sums)
+                    for y in 0..<height {
+                        let above = max(y - 2, 0)
+                        let below = min(y + 2, height - 1)
+                        let up = max(y - 1, 0)
+                        let down = min(y + 1, height - 1)
+                        for x in 0..<width {
+                            let index = (y * width + x) * 4
+                            output[index + 3] = 1
+                            let center = meters[y * width + x]
+                            guard center > 0 else { continue }
+                            if readsDistance, abs(y - height / 2) <= 2, abs(x - width / 2) <= 2 { distances.append(center) }
+                            if fixedRange, center > far { continue }
+                            let level = surface[y * width + x]
+                            let left = max(x - 2, 0)
+                            let right = min(x + 2, width - 1)
+                            let slopeX = DepthMath.slope(level, before: surface[y * width + left], beforeGap: x - left,
+                                                         after: surface[y * width + right], afterGap: right - x)
+                            let slopeY = DepthMath.slope(level, before: surface[above * width + x], beforeGap: y - above,
+                                                         after: surface[below * width + x], afterGap: below - y)
+                            // One depth sample covers roughly distance / width meters across the frame.
+                            let footprint = level / Float(width)
+                            let gradientX = slopeX / footprint * relief
+                            let gradientY = slopeY / footprint * relief
+                            let length = (gradientX * gradientX + gradientY * gradientY + 1).squareRoot()
+                            let facing = (gradientX * lightX + gradientY * lightY - lightZ) / length
+                            // Wrapped lighting: surfaces turned away fade to shadow instead of going black.
+                            var light = min(1, max(0, (facing + 0.35) / 1.35))
+                            // Outline the near side of a depth edge, such as fingers against a wall.
+                            let jump = max(Float(0.04), center * 0.04)
+                            if meters[y * width + max(x - 1, 0)] - center > jump
+                                || meters[y * width + min(x + 1, width - 1)] - center > jump
+                                || meters[up * width + x] - center > jump || meters[down * width + x] - center > jump {
+                                light *= 0.3
+                            }
+                            output[index] = min(1, max(0, (center - near) * inverseSpan))
+                            output[index + 1] = 1
+                            output[index + 2] = light
+                        }
                     }
                 }
             }
@@ -244,12 +292,48 @@ final class LidarDepthView {
         let aligned = sensor.clampedToExtent().transformed(by: CGAffineTransform(
             a: bounds.width / CGFloat(width), b: 0, c: 0, d: bounds.height / CGFloat(height),
             tx: bounds.minX, ty: bounds.minY)).cropped(to: bounds)
-        guard let image = kernel.apply(extent: bounds, arguments: [video, aligned, settings.display == .overlay ? 1.0 : 0.0]) else {
+        // Fine texture comes from the camera: the depth sensors can't resolve skin-level detail.
+        let reduction = min(1, 360 / max(bounds.width, bounds.height))
+        let blurred = video.transformed(by: CGAffineTransform(scaleX: reduction, y: reduction))
+            .clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 2.5])
+            .transformed(by: CGAffineTransform(scaleX: 1 / reduction, y: 1 / reduction))
+            .cropped(to: bounds)
+        let options = CIVector(x: settings.display == .overlay ? 1 : 0, y: CGFloat(settings.detail), z: 0, w: 0)
+        guard let image = kernel.apply(extent: bounds, arguments: [video, aligned, blurred, options]) else {
             return nil
         }
         let ordered = distances.sorted()
         let reading: LidarReading = ordered.count >= 3 ? .distance(ordered[ordered.count / 2]) : .noReturn
         return (image, reading)
+    }
+
+    /// Box blur in place (horizontal, then vertical). Values outside the frame count as zero,
+    /// which the matching blur of the weights cancels out.
+    private static func boxBlur(_ values: inout [Float], scratch: inout [Float], width: Int, height: Int, radius: Int) {
+        values.withUnsafeMutableBufferPointer { data in
+            scratch.withUnsafeMutableBufferPointer { temp in
+                for y in 0..<height {
+                    let row = y * width
+                    var sum: Float = 0
+                    for x in 0..<min(radius, width) { sum += data[row + x] }
+                    for x in 0..<width {
+                        if x + radius < width { sum += data[row + x + radius] }
+                        if x - radius - 1 >= 0 { sum -= data[row + x - radius - 1] }
+                        temp[row + x] = sum
+                    }
+                }
+                for x in 0..<width {
+                    var sum: Float = 0
+                    for y in 0..<min(radius, height) { sum += temp[y * width + x] }
+                    for y in 0..<height {
+                        if y + radius < height { sum += temp[(y + radius) * width + x] }
+                        if y - radius - 1 >= 0 { sum -= temp[(y - radius - 1) * width + x] }
+                        data[y * width + x] = sum
+                    }
+                }
+            }
+        }
     }
 
     private func colorSpan(_ depth: DepthFrame, settings: LidarSettings, at time: Double) -> (Float, Float) {

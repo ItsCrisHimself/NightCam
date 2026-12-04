@@ -16,10 +16,12 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private let depthGate = NSLock()
     private var depthBusy = false
     private let session = AVCaptureSession()
-    private let videoOutput = AVCaptureVideoDataOutput()
+    // Recreated for every camera setup: an output left over from an earlier depth synchronizer
+    // can stop delivering frames to a new one.
+    private var videoOutput = AVCaptureVideoDataOutput()
     private let photoOutput = AVCapturePhotoOutput()
     private let audioOutput = AVCaptureAudioDataOutput()
-    private let depthOutput = AVCaptureDepthDataOutput()
+    private var depthOutput = AVCaptureDepthDataOutput()
     private lazy var context = metalDevice.map { CIContext(mtlDevice: $0, options: [.cacheIntermediates: false]) }
         ?? CIContext(options: [.cacheIntermediates: false])
 
@@ -47,6 +49,11 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private let lidarDepthView = LidarDepthView()
     private let depthSmoother = DepthSmoother()
     private var latestDepth: (frame: DepthFrame, time: Double)?
+    private var pressureObservation: NSKeyValueObservation?
+    private var pressureThrottled = false
+    private var configureGeneration = 0
+    private var lidarFramesArrived = false
+    private var lidarRestarted = false
     private var lastDepthFrame = 0.0
     private var nextDepthReading = 0.0
     private var depthReading = LidarReading.waiting {
@@ -75,7 +82,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                                                    AVCaptureSession.runtimeErrorNotification]
         observerTokens = notifications.map { name in
             NotificationCenter.default.addObserver(forName: name, object: session, queue: nil) { [weak self] note in
-                self?.queue.async { [weak self] in self?.handleSessionNotification(note.name) }
+                let reason = (note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int)
+                    .flatMap(AVCaptureSession.InterruptionReason.init(rawValue:))
+                let noteName = note.name
+                self?.queue.async { [weak self] in self?.handleSessionNotification(noteName, reason: reason) }
             }
         }
     }
@@ -354,6 +364,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             if now - lastDepthFrame > 0.6 { depthReading = .waiting }
             return
         }
+        lidarFramesArrived = true
         let source = CIImage(cvPixelBuffer: pixels)
         let portrait = source.extent.width > source.extent.height ? source.oriented(.right) : source
         let bounds = portrait.extent
@@ -378,6 +389,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
         guard let depth = depth else {
             if now - lastDepthFrame > 0.6 { depthReading = .waiting }
+            if now - lastDepthFrame > 1 {
+                updateFrameSize(cameraImage.extent.size)
+                publishFrame(front ? mirrored(cameraImage) : cameraImage, timestamp: timestamp)
+            }
             return
         }
         let readsDistance = now >= nextDepthReading
@@ -479,6 +494,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private func configure() throws {
         Diagnostics.step("opening the \(mode.rawValue) camera (\(wantsFront ? "front" : "back"))")
         activity = .configuring
+        configureGeneration += 1
+        lidarFramesArrived = false
         if session.isRunning { session.stopRunning() }
         input = nil
         frames.store(nil)
@@ -511,6 +528,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             emit(.camera(CameraInfo(front: input?.device.position == .front)))
             activity = .ready
             Diagnostics.step("using LiDAR mode (\(input?.device.position == .front ? "front" : "back") camera)")
+            let generation = configureGeneration
+            queue.asyncAfter(deadline: .now() + 3) { [weak self] in self?.checkLidarFrames(generation) }
             return
         }
 
@@ -550,6 +569,11 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         defer { session.commitConfiguration() }
         for existing in session.inputs { session.removeInput(existing) }
         for existing in session.outputs { session.removeOutput(existing) }
+        videoOutput = AVCaptureVideoDataOutput()
+        videoOutput.alwaysDiscardsLateVideoFrames = true
+        depthOutput = AVCaptureDepthDataOutput()
+        pressureObservation = nil
+        pressureThrottled = false
         input = nil
         microphoneInput = nil
         let cameraInput = try AVCaptureDeviceInput(device: device)
@@ -596,6 +620,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             videoOutput.setSampleBufferDelegate(self, queue: queue)
         }
         input = cameraInput
+        pressureObservation = device.observe(\.systemPressureState, options: [.new]) { [weak self] device, _ in
+            self?.queue.async { self?.relievePressure(on: device) }
+        }
     }
 
     private func orient(_ connection: AVCaptureConnection?, mirrored: Bool) {
@@ -933,7 +960,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         } catch { noticeAndReturn(error) }
     }
 
-    private func handleSessionNotification(_ name: Notification.Name) {
+    private func handleSessionNotification(_ name: Notification.Name, reason: AVCaptureSession.InterruptionReason?) {
         if name == AVCaptureSession.interruptionEndedNotification {
             if foreground, activity == .unavailable { checkCameraPermission() }
             return
@@ -946,7 +973,19 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         resetDepthReading()
         resetTorsoTracking()
         if activity == .ready { activity = .unavailable }
-        if foreground { emit(.notice("Camera interrupted", isError: true)) }
+        if foreground {
+            let message: String
+            switch reason {
+            case .videoDeviceNotAvailableDueToSystemPressure?:
+                message = "Camera paused because the phone is too warm. Let it cool for a minute."
+            case .videoDeviceInUseByAnotherClient?:
+                message = "Another app is using the camera."
+            default:
+                message = name == AVCaptureSession.runtimeErrorNotification ? "Camera error. Restarting…" : "Camera interrupted"
+            }
+            Diagnostics.step("handling a camera interruption: \(message)")
+            emit(.notice(message, isError: true))
+        }
         if name == AVCaptureSession.runtimeErrorNotification {
             // A runtime error doesn't send an "interruption ended" notice, so try to restart on our own.
             queue.asyncAfter(deadline: .now() + 1) { [weak self] in
@@ -954,6 +993,46 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 self.checkCameraPermission()
             }
         }
+    }
+
+    private func checkLidarFrames(_ generation: Int) {
+        guard generation == configureGeneration, mode == .lidar, foreground, activity == .ready else { return }
+        guard !lidarFramesArrived else {
+            lidarRestarted = false
+            return
+        }
+        if lidarRestarted {
+            lidarRestarted = false
+            report(CameraFailure.lidarNoFrames)
+        } else {
+            lidarRestarted = true
+            Diagnostics.step("restarting a depth camera that sent no frames")
+            configureOrReport()
+        }
+    }
+
+    /// Lowers the frame rate while the phone is hot, as Apple recommends, so the camera isn't shut off.
+    private func relievePressure(on device: AVCaptureDevice) {
+        guard device === input?.device, mode != .longExposure else { return }
+        let level = device.systemPressureState.level
+        let strained = level == .serious || level == .critical
+        guard strained != pressureThrottled else { return }
+        if strained, !device.activeFormat.videoSupportedFrameRateRanges.contains(where: {
+            $0.minFrameRate <= 15 && $0.maxFrameRate >= 20
+        }) { return }
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if strained {
+                device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 20)
+                device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 15)
+            } else {
+                device.activeVideoMinFrameDuration = .invalid
+                device.activeVideoMaxFrameDuration = .invalid
+            }
+            pressureThrottled = strained
+            Diagnostics.step(strained ? "slowing the camera because the phone is warm" : "restoring the camera frame rate")
+        } catch { report(error) }
     }
 
     private func resetTorsoTracking() {

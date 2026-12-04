@@ -35,7 +35,10 @@ final class CameraModel: ObservableObject {
         engine.onEvent = { [weak self] event in
             guard let self = self else { return }
             switch event {
-            case let .activity(activity): self.activity = activity
+            case let .activity(activity):
+                if activity == .ready, self.activity == .unavailable || self.activity == .configuring,
+                   self.notice?.isError == true { self.notice = nil }
+                self.activity = activity
             case let .camera(info): self.info = info
             case let .frameSize(size): self.frameSize = size
             case let .depthReading(reading): self.depthReading = reading
@@ -69,7 +72,7 @@ struct CameraView: View {
         case saturation, contrast, warmth, exposure, intensity
         case effectAmount, effectPalette, effectDetail, vascular, metalFinish, tanTone
         case waist, waistMode, followHips, targetWidth, targetHeight, bodyPosition, trackHeight
-        case lidarView, lidarRange, relief, lidarSmooth, lineSpacing, lineThickness, sweepSpeed, sweepWidth, overlay
+        case lidarView, lidarRange, relief, smoothing, detail, lidarSmooth, lineSpacing, lineThickness, sweepSpeed, sweepWidth, overlay
         case stacking, duration, farFocus
 
         var isWaist: Bool {
@@ -448,7 +451,7 @@ struct CameraView: View {
         look += [AdjustControl.saturation, .contrast, .warmth, .exposure]
         switch camera.mode {
         case .lidar:
-            guard camera.lidar.display.isBodyEffect else { return [.lidarView, .lidarRange, .relief, .lidarSmooth] }
+            guard camera.lidar.display.isBodyEffect else { return [.lidarView, .relief, .smoothing, .detail, .lidarRange, .lidarSmooth] }
             var depth: [AdjustControl] = [.lidarView]
             depth += camera.lidar.display == .lines ? [.lineSpacing, .lineThickness] : [.sweepSpeed, .sweepWidth]
             depth.append(.overlay)
@@ -517,7 +520,9 @@ struct CameraView: View {
         case .lidarView: return "View"
         case .lidarRange: return "Color range"
         case .relief: return "Relief"
-        case .lidarSmooth: return "Smooth"
+        case .smoothing: return "Smoothing"
+        case .detail: return "Detail"
+        case .lidarSmooth: return "Fill gaps"
         case .lineSpacing: return "Line spacing"
         case .lineThickness: return "Line thickness"
         case .sweepSpeed: return "Sweep speed"
@@ -619,8 +624,16 @@ struct CameraView: View {
             adjustSlider(control, value: $camera.lidar.relief, range: 0...1) {
                 camera.lidar.relief = lidarDefaults.relief
             }
+        case .smoothing:
+            adjustSlider(control, value: $camera.lidar.smoothing, range: 0...1) {
+                camera.lidar.smoothing = lidarDefaults.smoothing
+            }
+        case .detail:
+            adjustSlider(control, value: $camera.lidar.detail, range: 0...1) {
+                camera.lidar.detail = lidarDefaults.detail
+            }
         case .lidarSmooth:
-            Toggle("Smooth depth", isOn: $camera.lidar.smooth)
+            Toggle("Fill depth gaps", isOn: $camera.lidar.smooth)
                 .font(.subheadline)
                 .disabled(camera.activity != .ready)
         case .lineSpacing:

@@ -3,11 +3,15 @@
 using namespace metal;
 
 // depth: r = position between near and far (0...1), g = has depth, b = surface lighting, all scaled by g.
-[[stitchable]] float4 lidarDepthView(coreimage::sample_t video, coreimage::sample_t depth, float overlay) {
+// options: x = 1 for Overlay, y = camera detail amount.
+[[stitchable]] float4 lidarDepthView(coreimage::sample_t video, coreimage::sample_t depth,
+                                     coreimage::sample_t blurred, float4 options) {
+    const float3 weights = float3(0.2126f, 0.7152f, 0.0722f);
     const float3 rgb = video.rgb;
-    const float luma = clamp(dot(rgb, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f, 1.0f);
+    const float luma = clamp(dot(rgb, weights), 0.0f, 1.0f);
+    const bool overlay = options.x > 0.5f;
     const float3 quiet = float3(0.012f, 0.018f, 0.029f);
-    const float3 empty = overlay > 0.5f ? quiet + float3(luma * 0.27f) : quiet;
+    const float3 empty = overlay ? quiet + float3(luma * 0.27f) : quiet;
     const float coverage = smoothstep(0.35f, 0.75f, depth.g);
     if (coverage <= 0.0f) { return float4(empty, 1.0f); }
 
@@ -20,12 +24,14 @@ using namespace metal;
     const float3 color = t < 0.5f ? mix(nearColor, middleColor, t * 2.0f)
         : mix(middleColor, farColor, (t - 0.5f) * 2.0f);
     const float3 depthColor = color * color;
-    // Shade the depth surface like a lit 3D scan, with a small highlight on surfaces facing the light.
-    const float highlight = pow(lit, 14.0f) * 0.35f;
-    const float3 scan = depthColor * (0.16f + 1.05f * lit) + float3(highlight);
-    const float3 blended = mix(rgb, depthColor * (0.45f + 0.7f * sqrt(luma)), 0.5f) * (0.3f + 0.95f * lit)
+    // Fine texture from the camera (skin, hair, fabric) laid over the depth shape.
+    const float texture = clamp((luma - dot(blurred.rgb, weights)) * options.y * 4.0f, -0.6f, 0.6f);
+    // Shade the depth surface like a lit 3D scan, with a soft highlight on surfaces facing the light.
+    const float highlight = pow(lit, 10.0f) * 0.22f;
+    const float3 scan = depthColor * (0.14f + 0.95f * lit) * (1.0f + texture) + float3(highlight);
+    const float3 blended = mix(rgb, depthColor * (0.45f + 0.7f * sqrt(luma)), 0.45f) * (0.35f + 0.85f * lit)
         + float3(highlight * 0.6f);
-    return float4(mix(empty, overlay > 0.5f ? blended : scan, coverage), 1.0f);
+    return float4(mix(empty, overlay ? blended : max(scan, float3(0.0f)), coverage), 1.0f);
 }
 
 // controls: x = sweep (1) or lines (0), y = sweep depth or line spacing in meters,
