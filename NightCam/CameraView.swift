@@ -478,7 +478,7 @@ struct CameraView: View {
             if showAdjustments {
                 adjustmentPanel
             } else {
-                if showsDepthReadout { depthLegend }
+                if showsDepthReadout, !camera.lidar.display.isDepthOnly { depthLegend }
                 if camera.mode != .lidar, !camera.info.front, !camera.info.lenses.isEmpty { lensControls }
                 modeControls
             }
@@ -530,6 +530,7 @@ struct CameraView: View {
         look += [AdjustControl.saturation, .contrast, .warmth, .exposure]
         switch camera.mode {
         case .lidar:
+            if camera.lidar.display.isDepthOnly { return [.lidarView, .relief, .smoothing, .lidarRange] }
             guard camera.lidar.display.isBodyEffect else { return [.lidarView, .relief, .smoothing, .detail, .lidarRange, .lidarSmooth] }
             var depth: [AdjustControl] = [.lidarView]
             depth += camera.lidar.display == .lines ? [.lineSpacing, .lineThickness] : [.sweepSpeed, .sweepWidth]

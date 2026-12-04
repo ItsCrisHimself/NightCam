@@ -9,8 +9,17 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
-    timeout-minutes: 25
+    # GitHub's Apple Silicon Macs are often busy for 5-15 minutes. The same build also starts on an
+    # Intel Mac, which comes from a separate pool; whichever finishes first publishes the IPA.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
     steps:
       - uses: actions/checkout@v6
         with:
@@ -51,7 +60,7 @@ jobs:
           unzip -tq NightCam.ipa
       - uses: actions/upload-artifact@v7
         with:
-          name: NightCam
+          name: NightCam-${{ matrix.runner }}
           path: NightCam.ipa
           if-no-files-found: error
       - name: Publish IPA release
@@ -63,7 +72,18 @@ jobs:
           version=$(sed -n "s/^ *MARKETING_VERSION: '\(.*\)'.*/\1/p" project.yml | head -1)
           test -n "$version"
           tag="v$version"
+          published() {
+            test "$(gh release view "$tag" --json targetCommitish --jq .targetCommitish 2>/dev/null)" = "$GITHUB_SHA"
+          }
+          if published; then
+            echo "The other runner already published this build."
+            exit 0
+          fi
           gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
-          gh release create "$tag" NightCam.ipa --target "$GITHUB_SHA" \
-            --title "NightCam $version" --notes "Unsigned build of $GITHUB_SHA. Install with Sideloadly."
+          if ! gh release create "$tag" NightCam.ipa --target "$GITHUB_SHA" \
+            --title "NightCam $version" --notes "Unsigned build of $GITHUB_SHA. Install with Sideloadly."; then
+            # Both runners can finish at the same time; that's fine if the other one published.
+            sleep 5
+            published
+          fi
 

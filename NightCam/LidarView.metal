@@ -61,3 +61,53 @@ using namespace metal;
     const float3 lined = mix(video.rgb, light, strength * core * 0.85f);
     return float4(lined + tint * tint * (strength * halo * 0.22f) * video.a, video.a);
 }
+
+// X-Ray and Red are drawn from depth alone, so they work in the dark.
+// depth: r = position between near and far, g = has depth, b = shading, all scaled by g.
+// glow: a blurred copy of depth for a soft halo around near shapes.
+
+// Ghostly glow where the surface turns away from the camera, bright on silhouettes, faint where it
+// faces you. Far surfaces fade into the dark.
+[[stitchable]] float4 lidarXRayView(coreimage::sample_t depth, coreimage::sample_t glow) {
+    const float coverage = smoothstep(0.35f, 0.75f, depth.g);
+    const float valid = max(depth.g, 0.0001f);
+    const float t = clamp(depth.r / valid, 0.0f, 1.0f);
+    const float rim = clamp(depth.b / valid, 0.0f, 1.0f);
+    const float nearness = 1.0f - 0.85f * smoothstep(0.15f, 1.0f, t);
+    const float glowValid = max(glow.g, 0.0001f);
+    const float glowNear = 1.0f - smoothstep(0.1f, 0.8f, glow.r / glowValid);
+    const float halo = clamp(glow.g, 0.0f, 1.0f) * glowNear;
+
+    const float3 deep = float3(0.02f, 0.06f, 0.13f);
+    const float3 cold = float3(0.50f, 0.82f, 1.0f);
+    const float body = (0.08f + 0.92f * pow(rim, 1.5f)) * nearness;
+    float3 color = (deep * nearness + cold * body + float3(0.92f, 0.97f, 1.0f) * pow(rim, 6.0f) * nearness * 0.45f)
+        * coverage;
+    color += cold * halo * 0.16f + float3(0.0f, 0.006f, 0.014f);
+    color = min(color, float3(1.0f));
+    return float4(color * color, 1.0f);
+}
+
+// Lit from below in blood red, with near shapes rising out of black and a dim red haze around them.
+[[stitchable]] float4 lidarRedView(coreimage::sample_t depth, coreimage::sample_t glow) {
+    const float coverage = smoothstep(0.35f, 0.75f, depth.g);
+    const float valid = max(depth.g, 0.0001f);
+    const float t = clamp(depth.r / valid, 0.0f, 1.0f);
+    const float lit = clamp(depth.b / valid, 0.0f, 1.0f);
+    const float nearness = 1.0f - 0.9f * smoothstep(0.1f, 1.0f, t);
+    const float level = lit * nearness;
+    float3 color;
+    if (level < 0.4f) {
+        color = mix(float3(0.012f, 0.0f, 0.002f), float3(0.36f, 0.0f, 0.02f), level / 0.4f);
+    } else if (level < 0.8f) {
+        color = mix(float3(0.36f, 0.0f, 0.02f), float3(0.86f, 0.05f, 0.04f), (level - 0.4f) / 0.4f);
+    } else {
+        color = mix(float3(0.86f, 0.05f, 0.04f), float3(1.0f, 0.55f, 0.36f), (level - 0.8f) / 0.2f);
+    }
+    color *= coverage;
+    const float glowValid = max(glow.g, 0.0001f);
+    const float glowNear = 1.0f - smoothstep(0.1f, 0.8f, glow.r / glowValid);
+    color += float3(0.30f, 0.0f, 0.012f) * clamp(glow.g, 0.0f, 1.0f) * glowNear * 0.45f + float3(0.01f, 0.0f, 0.0f);
+    color = min(color, float3(1.0f));
+    return float4(color * color, 1.0f);
+}

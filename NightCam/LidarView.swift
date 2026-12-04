@@ -6,9 +6,13 @@ enum LidarDisplay: String, CaseIterable, Identifiable {
     case overlay = "Overlay"
     case lines = "Lines"
     case sweep = "Sweep"
+    case xray = "X-Ray"
+    case red = "Red"
 
     var id: Self { self }
     var isBodyEffect: Bool { self == .lines || self == .sweep }
+    /// Drawn from depth alone, so they work in a dark room where the camera sees nothing.
+    var isDepthOnly: Bool { self == .xray || self == .red }
 }
 
 struct LidarSettings {
@@ -29,7 +33,7 @@ struct LidarSettings {
     var sweepWidth = 0.33
     var effectOpacity = 0.65
 
-    var filtersDepth: Bool { smooth || display.isBodyEffect }
+    var filtersDepth: Bool { smooth || display.isBodyEffect || display.isDepthOnly }
 }
 
 enum LidarReading: Equatable {
@@ -168,18 +172,28 @@ final class LidarDepthView {
     private static let kernel: CIColorKernel? = ImageKernels.library.flatMap {
         try? CIColorKernel(functionName: "lidarDepthView", fromMetalLibraryData: $0)
     }
+    private static let xrayKernel: CIColorKernel? = ImageKernels.library.flatMap {
+        try? CIColorKernel(functionName: "lidarXRayView", fromMetalLibraryData: $0)
+    }
+    private static let redKernel: CIColorKernel? = ImageKernels.library.flatMap {
+        try? CIColorKernel(functionName: "lidarRedView", fromMetalLibraryData: $0)
+    }
     private static let histogramStep: Float = 0.01
     private var span: (near: Float, far: Float)?
     private var lastTime: Double?
     private var weighted = [Float]()
     private var weights = [Float]()
     private var scratch = [Float]()
+    // Last frame's shading, blended in so shading noise doesn't shimmer from frame to frame.
+    private var shading = [Float]()
+    private var shadingDisplay: LidarDisplay?
 
     static var isAvailable: Bool { kernel != nil }
 
     func reset() {
         span = nil
         lastTime = nil
+        shadingDisplay = nil
     }
 
     func render(_ depth: DepthFrame, video: CIImage, settings: LidarSettings, readsDistance: Bool,
@@ -195,11 +209,20 @@ final class LidarDepthView {
         let inverseSpan = 1 / max(far - near, 0.05)
         // 1.0 is true-to-life shading; higher exaggerates shape.
         let relief = Float(0.35 + settings.relief * 1.6)
-        // Light from the upper left, toward the camera. Rows run downward, so up is negative y.
-        let lightLength: Float = (0.45 * 0.45 + 0.6 * 0.6 + 1).squareRoot()
-        let lightX: Float = -0.45 / lightLength
-        let lightY: Float = -0.6 / lightLength
+        // Rows run downward, so up is negative y. Depth and Overlay are lit from the upper left;
+        // Red is lit from below, like a flashlight under the chin.
+        let xray = settings.display == .xray
+        let fromBelow = settings.display == .red
+        let lightDirection: (x: Float, y: Float) = fromBelow ? (0.2, 0.8) : (-0.45, -0.6)
+        let lightLength = (lightDirection.x * lightDirection.x + lightDirection.y * lightDirection.y + 1).squareRoot()
+        let lightX = lightDirection.x / lightLength
+        let lightY = lightDirection.y / lightLength
         let lightZ: Float = -1 / lightLength
+        let keepsShading = shadingDisplay == settings.display && shading.count == count
+        if !keepsShading {
+            shading = [Float](repeating: 0, count: count)
+            shadingDisplay = settings.display
+        }
 
         // Smooth the surface before lighting it. The sensors' depth has a fine ripple that
         // shading would otherwise turn into a water-like pattern. Radius scales with resolution.
@@ -243,6 +266,7 @@ final class LidarDepthView {
                         }
                     }
                     let surface = UnsafeBufferPointer(sums)
+                    shading.withUnsafeMutableBufferPointer { previous in
                     for y in 0..<height {
                         let above = max(y - 2, 0)
                         let below = min(y + 2, height - 1)
@@ -267,20 +291,34 @@ final class LidarDepthView {
                             let gradientX = slopeX / footprint * relief
                             let gradientY = slopeY / footprint * relief
                             let length = (gradientX * gradientX + gradientY * gradientY + 1).squareRoot()
-                            let facing = (gradientX * lightX + gradientY * lightY - lightZ) / length
-                            // Wrapped lighting: surfaces turned away fade to shadow instead of going black.
-                            var light = min(1, max(0, (facing + 0.35) / 1.35))
-                            // Outline the near side of a depth edge, such as fingers against a wall.
+                            var light: Float
+                            if xray {
+                                // X-Ray glows where the surface turns away from the camera, like the
+                                // edges of a body on an X-ray film.
+                                light = 1 - 1 / length
+                            } else {
+                                let facing = (gradientX * lightX + gradientY * lightY - lightZ) / length
+                                // Wrapped lighting: surfaces turned away fade to shadow instead of going black.
+                                light = min(1, max(0, (facing + 0.35) / 1.35))
+                            }
+                            // The near side of a depth edge, such as fingers against a wall: outlined dark,
+                            // or glowing in X-Ray.
                             let jump = max(Float(0.04), center * 0.04)
                             if meters[y * width + max(x - 1, 0)] - center > jump
                                 || meters[y * width + min(x + 1, width - 1)] - center > jump
                                 || meters[up * width + x] - center > jump || meters[down * width + x] - center > jump {
-                                light *= 0.3
+                                light = xray ? 1 : light * 0.3
                             }
+                            let sample = y * width + x
+                            if keepsShading, previous[sample] > 0 {
+                                light = previous[sample] * 0.45 + light * 0.55
+                            }
+                            previous[sample] = max(light, 0.0001)
                             output[index] = min(1, max(0, (center - near) * inverseSpan))
                             output[index + 1] = 1
                             output[index + 2] = light
                         }
+                    }
                     }
                 }
             }
@@ -289,9 +327,20 @@ final class LidarDepthView {
         let sensor = CIImage(bitmapData: values, bytesPerRow: width * sampleStride,
                              size: CGSize(width: width, height: height), format: .RGBAf, colorSpace: nil)
         let bounds = video.extent
-        let aligned = sensor.clampedToExtent().transformed(by: CGAffineTransform(
-            a: bounds.width / CGFloat(width), b: 0, c: 0, d: bounds.height / CGFloat(height),
-            tx: bounds.minX, ty: bounds.minY)).cropped(to: bounds)
+        let toScreen = CGAffineTransform(a: bounds.width / CGFloat(width), b: 0, c: 0, d: bounds.height / CGFloat(height),
+                                         tx: bounds.minX, ty: bounds.minY)
+        let aligned = sensor.clampedToExtent().transformed(by: toScreen).cropped(to: bounds)
+        let ordered = distances.sorted()
+        let reading: LidarReading = ordered.count >= 3 ? .distance(ordered[ordered.count / 2]) : .noReturn
+        if settings.display.isDepthOnly {
+            guard let scary = (xray ? Self.xrayKernel : Self.redKernel) else { return nil }
+            // A soft glow around near shapes, blurred at depth resolution where it's cheap.
+            let glow = sensor.clampedToExtent()
+                .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: Double(width) / 48])
+                .transformed(by: toScreen).cropped(to: bounds)
+            guard let image = scary.apply(extent: bounds, arguments: [aligned, glow]) else { return nil }
+            return (image, reading)
+        }
         // Fine texture comes from the camera: the depth sensors can't resolve skin-level detail.
         let reduction = min(1, 360 / max(bounds.width, bounds.height))
         let blurred = video.transformed(by: CGAffineTransform(scaleX: reduction, y: reduction))
@@ -303,8 +352,6 @@ final class LidarDepthView {
         guard let image = kernel.apply(extent: bounds, arguments: [video, aligned, blurred, options]) else {
             return nil
         }
-        let ordered = distances.sorted()
-        let reading: LidarReading = ordered.count >= 3 ? .distance(ordered[ordered.count / 2]) : .noReturn
         return (image, reading)
     }
 
