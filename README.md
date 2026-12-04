@@ -26,6 +26,12 @@ Use **Vascular Detail** under Stage Tan to bring out fine lines already visible 
 
 **Body Oil** adds glossy highlights to visible skin. Set **Gloss** for strength, **Shine spread** for tight or broad highlights, and **Highlight warmth** for a cooler or warmer reflection.
 
+**Pump** makes you look like you just finished a workout while staying true to the shot. **Fullness** rounds out lit muscle bellies and deepens the separations between them, **Flush** adds blood color to the skin, and **Veins** brings out veins and striations already visible.
+
+**Bronze Statue** turns your body into cast bronze using your real pose and shading. **Polish** sets how shiny the highlights on the muscle peaks get, **Patina** adds green-blue weathering in the creases, and **Surface detail** keeps or softens fine skin texture.
+
+**Gold Leaf** covers your skin in thin sheets of gold leaf. Real skin shows through at the seams, near your outline, and in deep creases. **Coverage** sets how much of you is covered, **Shine** how reflective the gold is, and **Crinkle** how wrinkled the leaf looks. The patina and the leaf stay pinned to your body as you move.
+
 ## Waist & Belly
 
 In Photo or Video, tap **Adjust**, raise **Waist & Belly**, and drag the target onto your waist. **Manual** holds the area in place by default. In **Front / back**, align the sides of your waist with both yellow marks. In **Belly left** or **Belly right**, center your waist on the cross and line up your belly edge with the yellow mark. Use **Target width** and **Target height** to resize it. Anything inside the manual area can move, including a hand or the background. The guide appears in the viewfinder.

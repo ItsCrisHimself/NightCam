@@ -13,6 +13,25 @@ struct PersonMatteFrame {
                     CVPixelBufferGetHeight(pixels), CVPixelBufferGetBytesPerRow(pixels))
     }
 
+    /// The person's center of mass in image coordinates. Steadier than the bounds when an arm moves.
+    var subjectCenter: CGPoint? {
+        withSamples { base, width, height, stride -> CGPoint? in
+            var sumX = 0, sumY = 0, count = 0
+            for y in Swift.stride(from: 0, to: height, by: 4) {
+                for x in Swift.stride(from: 0, to: width, by: 4) where base[y * stride + x] >= 170 {
+                    sumX += x
+                    sumY += y
+                    count += 1
+                }
+            }
+            guard count > 0 else { return nil }
+            let extent = image.extent
+            let x = (CGFloat(sumX) / CGFloat(count) + 0.5) * extent.width / CGFloat(width)
+            let y = (CGFloat(sumY) / CGFloat(count) + 0.5) * extent.height / CGFloat(height)
+            return CGPoint(x: extent.minX + x, y: extent.maxY - y)
+        } ?? nil
+    }
+
     var subjectBounds: CGRect? {
         withSamples { base, width, height, stride -> CGRect? in
             var left = width, right = -1, top = height, bottom = -1

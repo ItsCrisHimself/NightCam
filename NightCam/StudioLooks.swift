@@ -1,4 +1,5 @@
 import CoreImage
+import Foundation
 
 enum StudioStyle: Int {
     case nightCity = 0
@@ -13,6 +14,9 @@ enum StudioStyle: Int {
     case stageTan = 9
     case marbleStatue = 10
     case bodyOil = 11
+    case pump = 12
+    case bronzeStatue = 13
+    case goldLeaf = 14
 
     var controls: (amount: String, palette: String, detail: String) {
         switch self {
@@ -28,12 +32,16 @@ enum StudioStyle: Int {
         case .stageTan: return ("Tan depth", "Sheen", "Definition")
         case .marbleStatue: return ("Relief", "Stone tone", "Veining")
         case .bodyOil: return ("Gloss", "Shine spread", "Highlight warmth")
+        case .pump: return ("Fullness", "Flush", "Veins")
+        case .bronzeStatue: return ("Polish", "Patina", "Surface detail")
+        case .goldLeaf: return ("Coverage", "Shine", "Crinkle")
         }
     }
 
     var usesPersonMatte: Bool {
         switch self {
-        case .stageTan, .bodyOil, .marbleStatue, .blackoutStudio, .liquidChrome: return true
+        case .stageTan, .bodyOil, .marbleStatue, .blackoutStudio, .liquidChrome, .pump, .bronzeStatue, .goldLeaf:
+            return true
         default: return false
         }
     }
@@ -46,6 +54,9 @@ enum StudioStyle: Int {
         case .stageTan: return StudioTuning(amount: 0.55, palette: 0.25, detail: 0.70)
         case .marbleStatue: return StudioTuning(amount: 0.65, palette: 0, detail: 0.35)
         case .bodyOil: return StudioTuning(amount: 0.70, palette: 0.40, detail: 0.25)
+        case .pump: return StudioTuning(amount: 0.60, palette: 0.35, detail: 0.45)
+        case .bronzeStatue: return StudioTuning(amount: 0.60, palette: 0.35, detail: 0.50)
+        case .goldLeaf: return StudioTuning(amount: 0.75, palette: 0.55, detail: 0.45)
         default: return StudioTuning()
         }
     }
@@ -97,6 +108,10 @@ enum StudioLooks {
     private static let stageTanKernel = makeKernel("stageTanLook")
     private static let marbleKernel = makeKernel("marbleStatueLook")
     private static let bodyOilKernel = makeKernel("bodyOilLook")
+    private static let pumpKernel = makeKernel("pumpLook")
+    private static let bronzeKernel = makeKernel("bronzeStatueLook")
+    private static let goldLeafKernel = makeKernel("goldLeafLook")
+    private static let anchor = SubjectAnchor()
 
     static func apply(_ style: StudioStyle, to image: CIImage, tuning: StudioTuning,
                       personMatte: PersonMatteFrame?, grainPhase: Double) -> CIImage {
@@ -157,6 +172,30 @@ enum StudioLooks {
             let surrounding = blur(image, fraction: 0.025 + tuning.palette * 0.010)
             let settings = CIVector(x: CGFloat(tuning.amount), y: CGFloat(tuning.palette), z: CGFloat(tuning.detail))
             return kernel.apply(extent: extent, arguments: [image, surface, surrounding, matte, settings]) ?? image
+        case .pump:
+            guard let matte = personMatte?.image, let kernel = pumpKernel,
+                  tuning.amount > 0 || tuning.palette > 0 || tuning.detail > 0 else { return image }
+            let close = blur(image, fraction: 0.0055)
+            let broad = blur(image, fraction: 0.033)
+            let fine = tuning.detail > 0 ? blur(image, fraction: 0.0013, maximumDimension: 1600) : close
+            let settings = CIVector(x: CGFloat(tuning.amount), y: CGFloat(tuning.palette), z: CGFloat(tuning.detail))
+            return kernel.apply(extent: extent, arguments: [image, close, broad, fine, matte, settings]) ?? image
+        case .bronzeStatue:
+            guard let matte = personMatte, let center = matte.subjectCenter, let kernel = bronzeKernel else { return image }
+            let close = blur(image, fraction: 0.004)
+            let broad = blur(image, fraction: 0.03)
+            let settings = CIVector(x: CGFloat(tuning.amount), y: CGFloat(tuning.palette), z: CGFloat(tuning.detail))
+            let subject = anchor.texture(following: center, in: extent)
+            return kernel.apply(extent: extent, arguments: [image, close, broad, matte.image, settings, subject]) ?? image
+        case .goldLeaf:
+            guard let matte = personMatte, let center = matte.subjectCenter, let kernel = goldLeafKernel else { return image }
+            let close = blur(image, fraction: 0.004)
+            let broad = blur(image, fraction: 0.03)
+            let inset = blur(matte.image, fraction: 0.025)
+            let settings = CIVector(x: CGFloat(tuning.amount), y: CGFloat(tuning.palette), z: CGFloat(tuning.detail))
+            let subject = anchor.texture(following: center, in: extent)
+            return kernel.apply(extent: extent, arguments: [image, close, broad, matte.image, inset, settings,
+                                                            subject]) ?? image
         }
 
         let settings = CIVector(x: CGFloat(style.rawValue), y: CGFloat(tuning.amount),
@@ -186,6 +225,27 @@ enum StudioLooks {
             .cropped(to: reduced.extent)
             .transformed(by: CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
             .cropped(to: extent)
+    }
+
+    /// Where a body texture (patina, leaf seams) is pinned. It follows the body's center of mass,
+    /// eased so the texture doesn't swim when an arm moves, and keeps a fixed scale for the frame size.
+    private final class SubjectAnchor {
+        private let lock = NSLock()
+        private var point: CGPoint?
+        private var frame = CGRect.null
+
+        func texture(following center: CGPoint, in extent: CGRect) -> CIVector {
+            lock.lock()
+            defer { lock.unlock() }
+            let scale = min(extent.width, extent.height)
+            var next = center
+            if let point = point, frame == extent, hypot(center.x - point.x, center.y - point.y) < scale * 0.4 {
+                next = CGPoint(x: point.x + (center.x - point.x) * 0.25, y: point.y + (center.y - point.y) * 0.25)
+            }
+            point = next
+            frame = extent
+            return CIVector(x: next.x, y: next.y, z: scale)
+        }
     }
 
     private static func makeKernel(_ name: String) -> CIColorKernel? {

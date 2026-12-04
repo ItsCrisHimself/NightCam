@@ -4,7 +4,10 @@ enum CameraFilter: String, CaseIterable, Identifiable {
     case original = "Original"
     case stageTan = "Stage Tan"
     case bodyOil = "Body Oil"
+    case pump = "Pump"
     case marbleStatue = "Marble Statue"
+    case bronzeStatue = "Bronze Statue"
+    case goldLeaf = "Gold Leaf"
     case blackoutStudio = "Blackout Studio"
     case liquidChrome = "Liquid Chrome"
     case paparazziFlash = "Paparazzi Flash"
@@ -40,6 +43,9 @@ enum CameraFilter: String, CaseIterable, Identifiable {
         case .stageTan: return .stageTan
         case .bodyOil: return .bodyOil
         case .marbleStatue: return .marbleStatue
+        case .pump: return .pump
+        case .bronzeStatue: return .bronzeStatue
+        case .goldLeaf: return .goldLeaf
         case .blackoutStudio: return .blackoutStudio
         case .liquidChrome: return .liquidChrome
         case .paparazziFlash: return .paparazziFlash
@@ -55,8 +61,8 @@ enum CameraFilter: String, CaseIterable, Identifiable {
 
     func apply(to image: CIImage, effect: StudioTuning, personMatte: PersonMatteFrame?, grainPhase: Double) -> CIImage {
         switch self {
-        case .stageTan, .bodyOil, .marbleStatue, .blackoutStudio, .liquidChrome, .paparazziFlash,
-             .nightCity, .blacklight, .infraredFilm, .risograph, .hologram, .dreamglass:
+        case .stageTan, .bodyOil, .pump, .marbleStatue, .bronzeStatue, .goldLeaf, .blackoutStudio, .liquidChrome,
+             .paparazziFlash, .nightCity, .blacklight, .infraredFilm, .risograph, .hologram, .dreamglass:
             guard let style = studioStyle else { return image }
             return StudioLooks.apply(style, to: image, tuning: effect, personMatte: personMatte,
                                      grainPhase: grainPhase)

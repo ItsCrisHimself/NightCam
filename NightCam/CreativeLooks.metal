@@ -369,3 +369,160 @@ static float marbleNoise(float2 position) {
     }
     return mix(image, lookOutput(stone, image.a), coverage);
 }
+
+// settings: x = fullness, y = flush, z = veins.
+[[stitchable]] float4 pumpLook(coreimage::sample_t image, coreimage::sample_t closeImage,
+                               coreimage::sample_t broadImage, coreimage::sample_t fineImage,
+                               coreimage::sample_t matte, float3 settings) {
+    const float person = studioPersonAlpha(matte);
+    if (person <= 0.0f) { return image; }
+
+    const float3 base = displayColor(image);
+    const float3 close = displayColor(closeImage);
+    const float luma = lookedLuma(base);
+    const float closeLuma = lookedLuma(close);
+    const float closeSkin = stageSkinKey(close);
+    const float coverage = person * max(stageSkinKey(base), 0.8f * closeSkin);
+    if (coverage <= 0.0f) { return image; }
+
+    const float3 broad = displayColor(broadImage);
+    const float broadLuma = lookedLuma(broad);
+    const float surface = closeSkin * stageSkinKey(broad) * smoothstep(0.5f, 0.9f, matte.r);
+    // Muscle-scale shape: lit muscle bellies stand out from the separations around them.
+    const float band = closeLuma - broadLuma;
+    const float shape = band / max(broadLuma, 0.16f);
+    const float full = settings.x * surface * smoothstep(0.006f, 0.03f, abs(band));
+    const float belly = smoothstep(0.0f, 0.3f, shape);
+    const float groove = smoothstep(0.0f, 0.3f, -shape);
+    float tone = luma * (1.0f + clamp(shape * 1.5f, -0.3f, 0.32f) * full);
+    // A fuller muscle catches a broader, softer highlight.
+    tone += (1.0f - tone) * belly * full * 0.1f;
+
+    // Veins and striations: thin ridges and grooves finer than the muscle shape.
+    if (settings.z > 0.0f) {
+        const float vein = lookedLuma(displayColor(fineImage)) - closeLuma;
+        const float thin = smoothstep(0.005f, 0.018f, abs(vein)) * (1.0f - smoothstep(0.09f, 0.16f, abs(vein)));
+        tone += clamp(vein, -0.08f, 0.08f) * thin * settings.z * surface * 1.6f;
+    }
+    tone = clamp(tone, 0.0f, 1.0f);
+
+    // Flush: more blood in the skin, strongest in the midtones and warmest in the separations.
+    const float flush = settings.y * (1.0f - smoothstep(0.55f, 0.95f, luma));
+    const float3 chroma = (base - luma) * (1.0f + 0.4f * flush + 0.3f * groove * full)
+        + float3(0.05f, -0.025f, -0.012f) * flush * (0.6f + 0.4f * groove);
+    const float3 color = float3(tone) + chroma * clamp(tone / max(luma, 0.05f), 0.6f, 1.5f);
+    return mix(image, lookOutput(color, image.a), coverage);
+}
+
+// settings: x = polish, y = patina, z = surface detail. subject: xy = anchor on the body, z = texture scale.
+[[stitchable]] float4 bronzeStatueLook(coreimage::sample_t image, coreimage::sample_t closeImage,
+                                       coreimage::sample_t broadImage, coreimage::sample_t matte,
+                                       float3 settings, float3 subject, coreimage::destination destination) {
+    const float coverage = studioPersonAlpha(matte);
+    if (coverage <= 0.0f) { return image; }
+
+    const float luma = lookedLuma(displayColor(image));
+    const float closeLuma = lookedLuma(displayColor(closeImage));
+    const float broadLuma = lookedLuma(displayColor(broadImage));
+    const float relief = clamp(luma - closeLuma, -0.12f, 0.12f);
+    const float tone = clamp(closeLuma + relief * mix(0.3f, 1.5f, settings.z), 0.0f, 1.0f);
+    const float shape = (closeLuma - broadLuma) / max(broadLuma, 0.16f);
+    const float crease = smoothstep(0.02f, 0.25f, -shape);
+    const float peak = smoothstep(0.02f, 0.25f, shape);
+
+    // Cast bronze: near-black brown in shadow, warm bronze midtones, pale gold where the light hits.
+    const float metalTone = pow(tone, mix(1.0f, 1.45f, settings.x));
+    const float3 shadow = float3(0.10f, 0.062f, 0.034f);
+    const float3 middle = float3(0.62f, 0.41f, 0.21f);
+    const float3 lit = float3(0.93f, 0.76f, 0.50f);
+    float3 color = metalTone < 0.5f ? mix(shadow, middle, metalTone * 2.0f)
+        : mix(middle, lit, (metalTone - 0.5f) * 2.0f);
+
+    // Patina collects in the creases between muscles, in uneven patches.
+    const float2 p = (destination.coord() - subject.xy) / subject.z;
+    const float patches = marbleNoise(p * 5.3f + float2(3.7f, 1.9f)) * 0.65f + marbleNoise(p * 17.0f) * 0.35f;
+    const float patina = settings.y * clamp(crease * smoothstep(0.25f, 0.6f, patches + crease * 0.25f)
+        + 0.5f * (1.0f - smoothstep(0.12f, 0.42f, tone)) * smoothstep(0.55f, 0.8f, patches), 0.0f, 1.0f);
+    const float3 verdigris = mix(float3(0.17f, 0.28f, 0.23f), float3(0.42f, 0.64f, 0.55f), tone);
+    color = mix(color, verdigris, patina * 0.85f);
+
+    // Polished highlights on the muscle peaks. Patina stays matte.
+    const float shine = smoothstep(mix(0.82f, 0.6f, settings.x), 0.98f, tone) * (0.45f + 0.55f * peak) * (1.0f - patina);
+    color = mix(color, float3(1.0f, 0.93f, 0.78f), shine * (0.3f + 0.6f * settings.x));
+    color += relief * settings.z * 0.2f;
+    return mix(image, lookOutput(color, image.a), coverage);
+}
+
+static float2 leafPoint(float2 cell) {
+    return float2(marbleHash(cell), marbleHash(cell + float2(41.3f, 17.9f)));
+}
+
+// Distance to the nearest seam between irregular sheets: 0 on a seam, larger toward a sheet's middle.
+static float leafSeam(float2 position) {
+    const float2 cell = floor(position);
+    const float2 offset = fract(position);
+    float first = 8.0f;
+    float second = 8.0f;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            const float2 neighbor = float2(float(x), float(y));
+            const float2 toPoint = neighbor + 0.15f + 0.7f * leafPoint(cell + neighbor) - offset;
+            const float squared = dot(toPoint, toPoint);
+            if (squared < first) {
+                second = first;
+                first = squared;
+            } else if (squared < second) {
+                second = squared;
+            }
+        }
+    }
+    return sqrt(second) - sqrt(first);
+}
+
+// settings: x = coverage, y = shine, z = crinkle. inset: the person matte blurred, so it falls off near the outline.
+[[stitchable]] float4 goldLeafLook(coreimage::sample_t image, coreimage::sample_t closeImage,
+                                   coreimage::sample_t broadImage, coreimage::sample_t matte,
+                                   coreimage::sample_t inset, float3 settings, float3 subject,
+                                   coreimage::destination destination) {
+    const float person = studioPersonAlpha(matte);
+    if (person <= 0.0f) { return image; }
+
+    const float3 base = displayColor(image);
+    const float3 close = displayColor(closeImage);
+    const float skin = smoothstep(0.12f, 0.45f, max(stageSkinKey(base), stageSkinKey(close)));
+    if (skin <= 0.0f) { return image; }
+
+    const float luma = lookedLuma(base);
+    const float closeLuma = lookedLuma(close);
+    const float broadLuma = lookedLuma(displayColor(broadImage));
+    const float crease = smoothstep(0.03f, 0.3f, -(closeLuma - broadLuma) / max(broadLuma, 0.16f));
+
+    // Leaf is laid in irregular sheets with ragged edges. It tears at the seams, near the outline
+    // and in the deepest creases, where the skin shows through.
+    const float2 p = (destination.coord() - subject.xy) / subject.z;
+    const float torn = marbleNoise(p * 31.0f) * 0.6f + marbleNoise(p * 83.0f + 7.0f) * 0.4f;
+    const float2 warp = float2(marbleNoise(p * 3.1f + 11.0f), marbleNoise(p * 3.1f + 23.0f)) - 0.5f;
+    const float seam = leafSeam(p * 7.0f + warp * 0.8f);
+    const float seamWidth = mix(0.16f, 0.015f, settings.x) * (0.5f + torn);
+    const float seamBare = 1.0f - smoothstep(seamWidth, seamWidth + 0.02f, seam);
+    const float edge = inset.r + (torn - 0.5f) * 0.12f;
+    const float edgeBare = 1.0f - smoothstep(mix(0.92f, 0.55f, settings.x), mix(0.97f, 0.62f, settings.x), edge);
+    const float creaseBare = smoothstep(mix(0.1f, 0.6f, settings.x), mix(0.2f, 0.75f, settings.x),
+                                        crease + (torn - 0.5f) * 0.2f);
+    const float leaf = 1.0f - max(seamBare, max(edgeBare, creaseBare));
+    if (leaf <= 0.0f) { return image; }
+
+    // Thin leaf follows the skin's shape but reflects like metal, with fine crinkles catching the light.
+    const float relief = clamp(luma - closeLuma, -0.12f, 0.12f);
+    const float crinkle = (marbleNoise(p * 70.0f) - 0.5f) * 0.65f + (marbleNoise(p * 170.0f + 5.0f) - 0.5f) * 0.35f;
+    const float tone = clamp(closeLuma + relief * 1.2f + crinkle * settings.z * (0.12f + 0.35f * closeLuma), 0.0f, 1.0f);
+    const float reflected = pow(tone, mix(1.1f, 1.7f, settings.y));
+    const float3 deep = float3(0.24f, 0.14f, 0.035f);
+    const float3 gold = float3(0.86f, 0.63f, 0.24f);
+    const float3 bright = float3(1.0f, 0.95f, 0.74f);
+    float3 color = reflected < 0.55f ? mix(deep, gold, reflected / 0.55f)
+        : mix(gold, bright, (reflected - 0.55f) / 0.45f);
+    const float glint = smoothstep(mix(0.9f, 0.7f, settings.y), 1.0f, tone + crinkle * settings.z * 0.25f);
+    color += float3(1.0f, 0.95f, 0.8f) * glint * settings.y * 0.35f;
+    return mix(image, lookOutput(color, image.a), person * skin * leaf);
+}
