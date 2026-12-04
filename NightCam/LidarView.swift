@@ -33,7 +33,7 @@ struct LidarSettings {
     var sweepWidth = 0.33
     var effectOpacity = 0.65
 
-    var filtersDepth: Bool { smooth || display.isBodyEffect || display.isDepthOnly }
+    var filtersDepth: Bool { smooth || display.isBodyEffect }
 }
 
 enum LidarReading: Equatable {
@@ -77,7 +77,8 @@ struct DepthFrame {
 /// larger changes are real movement and pass straight through, so the overlay doesn't lag behind you.
 final class DepthSmoother {
     private static let easing: Float = 0.3
-    private static let heldFrames: UInt8 = 4
+    // Only one missed reading is bridged; holding more leaves a ghost where you just were.
+    private static let heldFrames: UInt8 = 1
     private var meters = [Float]()
     private var misses = [UInt8]()
     private var width = 0
@@ -184,16 +185,12 @@ final class LidarDepthView {
     private var weighted = [Float]()
     private var weights = [Float]()
     private var scratch = [Float]()
-    // Last frame's shading, blended in so shading noise doesn't shimmer from frame to frame.
-    private var shading = [Float]()
-    private var shadingDisplay: LidarDisplay?
 
     static var isAvailable: Bool { kernel != nil }
 
     func reset() {
         span = nil
         lastTime = nil
-        shadingDisplay = nil
     }
 
     func render(_ depth: DepthFrame, video: CIImage, settings: LidarSettings, readsDistance: Bool,
@@ -218,11 +215,6 @@ final class LidarDepthView {
         let lightX = lightDirection.x / lightLength
         let lightY = lightDirection.y / lightLength
         let lightZ: Float = -1 / lightLength
-        let keepsShading = shadingDisplay == settings.display && shading.count == count
-        if !keepsShading {
-            shading = [Float](repeating: 0, count: count)
-            shadingDisplay = settings.display
-        }
 
         // Smooth the surface before lighting it. The sensors' depth has a fine ripple that
         // shading would otherwise turn into a water-like pattern. Radius scales with resolution.
@@ -266,7 +258,6 @@ final class LidarDepthView {
                         }
                     }
                     let surface = UnsafeBufferPointer(sums)
-                    shading.withUnsafeMutableBufferPointer { previous in
                     for y in 0..<height {
                         let above = max(y - 2, 0)
                         let below = min(y + 2, height - 1)
@@ -309,16 +300,10 @@ final class LidarDepthView {
                                 || meters[up * width + x] - center > jump || meters[down * width + x] - center > jump {
                                 light = xray ? 1 : light * 0.3
                             }
-                            let sample = y * width + x
-                            if keepsShading, previous[sample] > 0 {
-                                light = previous[sample] * 0.45 + light * 0.55
-                            }
-                            previous[sample] = max(light, 0.0001)
                             output[index] = min(1, max(0, (center - near) * inverseSpan))
                             output[index + 1] = 1
                             output[index + 2] = light
                         }
-                    }
                     }
                 }
             }
