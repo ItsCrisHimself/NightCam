@@ -5,8 +5,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: '5.0'
-    MARKETING_VERSION: '2.6'
-    CURRENT_PROJECT_VERSION: '17'
+    MARKETING_VERSION: '2.7'
+    CURRENT_PROJECT_VERSION: '18'
 targets:
   NightCam:
     type: application

@@ -3,13 +3,19 @@ import CoreImage
 enum CameraFilter: String, CaseIterable, Identifiable {
     case original = "Original"
     case stageTan = "Stage Tan"
+    case skinTone = "Skin Tone"
     case bodyOil = "Body Oil"
-    case pump = "Pump"
     case marbleStatue = "Marble Statue"
     case bronzeStatue = "Bronze Statue"
-    case goldLeaf = "Gold Leaf"
-    case blackoutStudio = "Blackout Studio"
+    case onyx = "Onyx"
+    case blackGold = "Black Gold"
     case liquidChrome = "Liquid Chrome"
+    case blockbuster = "Blockbuster"
+    case colorPop = "Color Pop"
+    case spartan = "Spartan"
+    case goldenEra = "Golden Era"
+    case crimson = "Crimson"
+    case blackoutStudio = "Blackout Studio"
     case paparazziFlash = "Paparazzi Flash"
     case nightCity = "Night City"
     case blacklight = "Blacklight"
@@ -34,7 +40,7 @@ enum CameraFilter: String, CaseIterable, Identifiable {
     case instant = "Instant"
 
     var id: Self { self }
-    static let studio = allCases.filter { $0.studioStyle != nil }
+    static let studio = allCases.filter { $0.studioStyle != nil && !creative.contains($0) }
     static let creative: [Self] = [.anime, .animeNegative, .neonInk, .softPortrait]
     static let classic = allCases.filter { $0 != .original && !studio.contains($0) && !creative.contains($0) }
 
@@ -43,9 +49,16 @@ enum CameraFilter: String, CaseIterable, Identifiable {
         case .stageTan: return .stageTan
         case .bodyOil: return .bodyOil
         case .marbleStatue: return .marbleStatue
-        case .pump: return .pump
         case .bronzeStatue: return .bronzeStatue
-        case .goldLeaf: return .goldLeaf
+        case .skinTone: return .skinTone
+        case .onyx: return .onyx
+        case .blackGold: return .blackGold
+        case .blockbuster: return .blockbuster
+        case .colorPop: return .colorPop
+        case .spartan: return .spartan
+        case .goldenEra: return .goldenEra
+        case .crimson: return .crimson
+        case .anime: return .anime
         case .blackoutStudio: return .blackoutStudio
         case .liquidChrome: return .liquidChrome
         case .paparazziFlash: return .paparazziFlash
@@ -61,13 +74,13 @@ enum CameraFilter: String, CaseIterable, Identifiable {
 
     func apply(to image: CIImage, effect: StudioTuning, personMatte: PersonMatteFrame?, grainPhase: Double) -> CIImage {
         switch self {
-        case .stageTan, .bodyOil, .pump, .marbleStatue, .bronzeStatue, .goldLeaf, .blackoutStudio, .liquidChrome,
+        case .stageTan, .skinTone, .bodyOil, .marbleStatue, .bronzeStatue, .onyx, .blackGold, .liquidChrome,
+             .blockbuster, .colorPop, .spartan, .goldenEra, .crimson, .blackoutStudio, .anime,
              .paparazziFlash, .nightCity, .blacklight, .infraredFilm, .risograph, .hologram, .dreamglass:
             guard let style = studioStyle else { return image }
             return StudioLooks.apply(style, to: image, tuning: effect, personMatte: personMatte,
                                      grainPhase: grainPhase)
         case .original: return image
-        case .anime: return CreativeLooks.illustrate(image, negative: false)
         case .animeNegative: return CreativeLooks.illustrate(image, negative: true)
         case .neonInk: return CreativeLooks.neon(image)
         case .softPortrait: return CreativeLooks.portrait(image)

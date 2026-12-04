@@ -370,50 +370,6 @@ static float marbleNoise(float2 position) {
     return mix(image, lookOutput(stone, image.a), coverage);
 }
 
-// settings: x = fullness, y = flush, z = veins.
-[[stitchable]] float4 pumpLook(coreimage::sample_t image, coreimage::sample_t closeImage,
-                               coreimage::sample_t broadImage, coreimage::sample_t fineImage,
-                               coreimage::sample_t matte, float3 settings) {
-    const float person = studioPersonAlpha(matte);
-    if (person <= 0.0f) { return image; }
-
-    const float3 base = displayColor(image);
-    const float3 close = displayColor(closeImage);
-    const float luma = lookedLuma(base);
-    const float closeLuma = lookedLuma(close);
-    const float closeSkin = stageSkinKey(close);
-    const float coverage = person * max(stageSkinKey(base), 0.8f * closeSkin);
-    if (coverage <= 0.0f) { return image; }
-
-    const float3 broad = displayColor(broadImage);
-    const float broadLuma = lookedLuma(broad);
-    const float surface = closeSkin * stageSkinKey(broad) * smoothstep(0.5f, 0.9f, matte.r);
-    // Muscle-scale shape: lit muscle bellies stand out from the separations around them.
-    const float band = closeLuma - broadLuma;
-    const float shape = band / max(broadLuma, 0.16f);
-    const float full = settings.x * surface * smoothstep(0.006f, 0.03f, abs(band));
-    const float belly = smoothstep(0.0f, 0.3f, shape);
-    const float groove = smoothstep(0.0f, 0.3f, -shape);
-    float tone = luma * (1.0f + clamp(shape * 1.5f, -0.3f, 0.32f) * full);
-    // A fuller muscle catches a broader, softer highlight.
-    tone += (1.0f - tone) * belly * full * 0.1f;
-
-    // Veins and striations: thin ridges and grooves finer than the muscle shape.
-    if (settings.z > 0.0f) {
-        const float vein = lookedLuma(displayColor(fineImage)) - closeLuma;
-        const float thin = smoothstep(0.005f, 0.018f, abs(vein)) * (1.0f - smoothstep(0.09f, 0.16f, abs(vein)));
-        tone += clamp(vein, -0.08f, 0.08f) * thin * settings.z * surface * 1.6f;
-    }
-    tone = clamp(tone, 0.0f, 1.0f);
-
-    // Flush: more blood in the skin, strongest in the midtones and warmest in the separations.
-    const float flush = settings.y * (1.0f - smoothstep(0.55f, 0.95f, luma));
-    const float3 chroma = (base - luma) * (1.0f + 0.4f * flush + 0.3f * groove * full)
-        + float3(0.05f, -0.025f, -0.012f) * flush * (0.6f + 0.4f * groove);
-    const float3 color = float3(tone) + chroma * clamp(tone / max(luma, 0.05f), 0.6f, 1.5f);
-    return mix(image, lookOutput(color, image.a), coverage);
-}
-
 // settings: x = polish, y = patina, z = surface detail. subject: xy = anchor on the body, z = texture scale.
 [[stitchable]] float4 bronzeStatueLook(coreimage::sample_t image, coreimage::sample_t closeImage,
                                        coreimage::sample_t broadImage, coreimage::sample_t matte,
@@ -453,76 +409,272 @@ static float marbleNoise(float2 position) {
     return mix(image, lookOutput(color, image.a), coverage);
 }
 
-static float2 leafPoint(float2 cell) {
-    return float2(marbleHash(cell), marbleHash(cell + float2(41.3f, 17.9f)));
+// Chroma that gives a color the hue and relative saturation of `pigment` at brightness `luma`.
+static float3 pigmentChroma(float3 pigment, float luma) {
+    const float level = lookedLuma(pigment);
+    return (pigment - level) / max(level, 0.01f) * luma;
 }
 
-// Distance to the nearest seam between irregular sheets: 0 on a seam, larger toward a sheet's middle.
-static float leafSeam(float2 position) {
-    const float2 cell = floor(position);
-    const float2 offset = fract(position);
-    float first = 8.0f;
-    float second = 8.0f;
-    for (int y = -1; y <= 1; y++) {
-        for (int x = -1; x <= 1; x++) {
-            const float2 neighbor = float2(float(x), float(y));
-            const float2 toPoint = neighbor + 0.15f + 0.7f * leafPoint(cell + neighbor) - offset;
-            const float squared = dot(toPoint, toPoint);
-            if (squared < first) {
-                second = first;
-                first = squared;
-            } else if (squared < second) {
-                second = squared;
-            }
-        }
+static float filmCurve(float x, float amount) {
+    const float clamped = clamp(x, 0.0f, 1.0f);
+    return mix(clamped, clamped * clamped * (3.0f - 2.0f * clamped), amount);
+}
+
+static float filmGrain(float2 pixel, float phase, float spacing) {
+    const uint2 cell = uint2(max(pixel, 0.0f) / spacing);
+    const uint seed = uint(phase + 8192.0f);
+    return flashGrain(cell, seed) * 0.73f + flashGrain(cell / 2u, seed + 29u) * 0.27f;
+}
+
+static float filmVignette(float2 pixel, float4 frame, float strength) {
+    const float2 centered = (pixel / max(frame.zw, float2(1.0f)) - 0.5f) * float2(1.15f, 1.0f);
+    return 1.0f - strength * smoothstep(0.3f, 0.8f, length(centered));
+}
+
+// settings: x = polish, y = edge light, z = surface detail, w = gold lines (Black Gold only).
+[[stitchable]] float4 onyxLook(coreimage::sample_t image, coreimage::sample_t closeImage,
+                               coreimage::sample_t lineImage, coreimage::sample_t midImage,
+                               coreimage::sample_t edges, coreimage::sample_t matte, float4 settings) {
+    const float coverage = studioPersonAlpha(matte);
+    if (coverage <= 0.0f) { return image; }
+
+    const float luma = lookedLuma(displayColor(image));
+    const float closeLuma = lookedLuma(displayColor(closeImage));
+    const float relief = clamp(luma - closeLuma, -0.1f, 0.1f);
+    const float tone = clamp(closeLuma + relief * mix(0.2f, 1.2f, settings.z), 0.0f, 1.0f);
+
+    // Polished black stone: the body's shading survives as a dim sheen.
+    float3 color = mix(float3(0.018f, 0.018f, 0.022f), float3(0.25f, 0.245f, 0.26f), pow(tone, 1.35f));
+    // Sharp reflections where the light hits, as on polished stone.
+    const float reflection = smoothstep(mix(0.86f, 0.6f, settings.x), 0.98f, tone);
+    color += float3(0.80f, 0.84f, 0.90f) * reflection * (0.35f + 0.6f * settings.x);
+    // Light catching the edge of each muscle.
+    const float rim = smoothstep(0.04f, 0.25f, edges.r) * smoothstep(0.12f, 0.45f, closeLuma);
+    color += float3(0.70f, 0.74f, 0.82f) * rim * settings.y * 0.75f;
+
+    if (settings.w > 0.0f) {
+        // Thin gold in the separations: places darker than their surroundings at line scale.
+        const float lineLuma = lookedLuma(displayColor(lineImage));
+        const float midLuma = lookedLuma(displayColor(midImage));
+        const float valley = (midLuma - lineLuma) / max(midLuma, 0.12f);
+        const float gold = smoothstep(mix(0.14f, 0.05f, settings.w), mix(0.24f, 0.12f, settings.w), valley)
+            * smoothstep(0.05f, 0.18f, midLuma);
+        const float3 goldColor = mix(float3(0.50f, 0.32f, 0.07f), float3(1.0f, 0.84f, 0.42f),
+                                     smoothstep(0.08f, 0.6f, midLuma));
+        color = mix(color, goldColor, gold);
     }
-    return sqrt(second) - sqrt(first);
+    return mix(image, lookOutput(color, image.a), coverage);
 }
 
-// settings: x = coverage, y = shine, z = crinkle. inset: the person matte blurred, so it falls off near the outline.
-[[stitchable]] float4 goldLeafLook(coreimage::sample_t image, coreimage::sample_t closeImage,
-                                   coreimage::sample_t broadImage, coreimage::sample_t matte,
-                                   coreimage::sample_t inset, float3 settings, float3 subject,
-                                   coreimage::destination destination) {
+// settings: x = grade strength, y = teal, z = contrast.
+[[stitchable]] float4 blockbusterLook(coreimage::sample_t image, coreimage::sample_t closeImage,
+                                      coreimage::sample_t broadImage, coreimage::sample_t matte, float3 settings) {
+    const float3 base = displayColor(image);
+    const float3 close = displayColor(closeImage);
+    const float luma = lookedLuma(base);
     const float person = studioPersonAlpha(matte);
-    if (person <= 0.0f) { return image; }
+    const float skin = max(stageSkinKey(base), 0.85f * stageSkinKey(close));
+    const float closeLuma = lookedLuma(close);
+    const float broadLuma = lookedLuma(displayColor(broadImage));
+    const float shape = clamp((closeLuma - broadLuma) / max(broadLuma, 0.16f) * 1.4f, -0.25f, 0.28f);
+    float tone = filmCurve(luma, 0.25f + 0.55f * settings.z);
+    tone = clamp(tone * (1.0f + shape * settings.z * person * 0.7f), 0.0f, 1.0f);
+
+    const float3 chroma = base - luma;
+    // The world: muted, teal in the shadows, warm-neutral in the highlights.
+    const float3 tint = mix(float3(-0.05f, 0.022f, 0.055f), float3(0.03f, 0.01f, -0.035f), smoothstep(0.12f, 0.85f, tone))
+        * (0.4f + 1.2f * settings.y);
+    const float3 world = float3(tone) + chroma * 0.5f + tint;
+    // You: warm bronze skin, while clothes and hair keep their color.
+    const float3 bronze = pigmentChroma(float3(1.0f, 0.64f, 0.38f), tone) * 0.55f + chroma * 0.35f;
+    const float3 body = float3(tone) + mix(chroma * 1.1f, bronze, skin * 0.8f) + float3(0.012f, 0.004f, -0.012f);
+    return lookOutput(mix(base, mix(world, body, person), settings.x), image.a);
+}
+
+// settings: x = body color, y = background darkness, z = contrast.
+[[stitchable]] float4 colorPopLook(coreimage::sample_t image, coreimage::sample_t closeImage,
+                                   coreimage::sample_t matte, float3 settings) {
+    const float3 base = displayColor(image);
+    const float luma = lookedLuma(base);
+    const float person = smoothstep(0.3f, 0.85f, matte.r);
+    const float skin = max(stageSkinKey(base), 0.85f * stageSkinKey(displayColor(closeImage)));
+    const float mono = filmCurve(luma, 0.3f + 0.5f * settings.z) * (1.0f - 0.6f * settings.y);
+    const float tone = filmCurve(luma, 0.15f + 0.35f * settings.z);
+    const float3 tan = pigmentChroma(float3(1.0f, 0.66f, 0.42f), tone) * 0.35f * settings.x * skin;
+    const float3 body = float3(tone) + (base - luma) * (1.0f + 0.4f * settings.x) + tan;
+    return lookOutput(mix(float3(mono), body, person), image.a);
+}
+
+// settings: x = grit, y = bronze, z = grain, w = grain phase. frame: origin and size.
+[[stitchable]] float4 spartanLook(coreimage::sample_t image, coreimage::sample_t closeImage,
+                                  coreimage::sample_t broadImage, coreimage::sample_t matte,
+                                  float4 settings, float4 frame, coreimage::destination destination) {
+    const float3 base = displayColor(image);
+    const float3 close = displayColor(closeImage);
+    const float luma = lookedLuma(base);
+    const float person = studioPersonAlpha(matte);
+    const float skin = person * max(stageSkinKey(base), 0.85f * stageSkinKey(close));
+    const float closeLuma = lookedLuma(close);
+    const float broadLuma = lookedLuma(displayColor(broadImage));
+    // Hard definition at muscle scale (not skin texture), strongest on the body.
+    const float shape = clamp((closeLuma - broadLuma) / max(broadLuma, 0.16f) * 1.8f, -0.35f, 0.38f);
+    float tone = luma * (1.0f + shape * settings.x * (0.45f + 0.55f * person));
+    // Crushed shadows and a hard film curve.
+    tone = filmCurve(pow(clamp(tone, 0.0f, 1.0f), 1.0f + 0.45f * settings.x), 0.35f + 0.45f * settings.x);
+
+    // Muted color that leans to a dusty sepia-bronze.
+    const float3 dark = float3(0.07f, 0.055f, 0.045f);
+    const float3 middle = float3(0.58f, 0.45f, 0.32f);
+    const float3 light = float3(0.96f, 0.90f, 0.78f);
+    const float3 ramp = tone < 0.5f ? mix(dark, middle, tone * 2.0f) : mix(middle, light, (tone - 0.5f) * 2.0f);
+    float3 color = mix(float3(tone) + (base - luma) * 0.35f, ramp, 0.55f);
+    // Skin goes a deeper bronze.
+    color = mix(color, float3(tone) + pigmentChroma(float3(0.95f, 0.6f, 0.36f), tone) * 0.5f, skin * settings.y);
+
+    const float2 pixel = destination.coord() - frame.xy;
+    color *= filmVignette(pixel, frame, 0.35f * settings.x);
+    if (settings.z > 0.0f) {
+        const float spacing = max(1.0f, min(frame.z, frame.w) / 900.0f);
+        color += filmGrain(pixel, settings.w, spacing) * settings.z * (0.05f + 0.12f * (1.0f - abs(2.0f * tone - 1.0f)));
+    }
+    return lookOutput(color, image.a);
+}
+
+// settings: x = fade, y = warmth, z = grain, w = grain phase. frame: origin and size.
+[[stitchable]] float4 goldenEraLook(coreimage::sample_t image, coreimage::sample_t haloImage,
+                                    coreimage::sample_t closeImage, coreimage::sample_t matte,
+                                    float4 settings, float4 frame, coreimage::destination destination) {
+    const float3 base = displayColor(image);
+    const float person = studioPersonAlpha(matte);
+    const float skin = person * max(stageSkinKey(base), 0.85f * stageSkinKey(displayColor(closeImage)));
+    // Film color: rich reds and oranges, olive greens, blues pulled toward a soft cyan.
+    float3 color = float3(base.r * 1.03f + 0.02f, base.g * 0.98f + 0.012f, base.b * 0.86f + 0.035f);
+    const float luma = lookedLuma(color);
+    color = luma + (color - luma) * 1.08f;
+    // A warm cast, strongest in the midtones, and a golden tan on the skin.
+    color += float3(0.045f, 0.015f, -0.045f) * settings.y * (0.5f + 0.5f * (1.0f - abs(2.0f * luma - 1.0f)));
+    color += pigmentChroma(float3(1.0f, 0.68f, 0.40f), luma) * 0.18f * skin * settings.y;
+    // Faded, warm blacks and soft highlights.
+    const float3 lift = float3(0.085f, 0.065f, 0.045f) * settings.x;
+    color = lift + color * (1.0f - lift - 0.05f * settings.x);
+    // Halation: bright areas bleed a warm red glow, as on old film.
+    color += displayColor(haloImage) * float3(1.0f, 0.42f, 0.2f) * 0.3f;
+
+    const float2 pixel = destination.coord() - frame.xy;
+    color *= filmVignette(pixel, frame, 0.22f);
+    if (settings.z > 0.0f) {
+        const float spacing = max(1.0f, min(frame.z, frame.w) / 800.0f);
+        color += filmGrain(pixel, settings.w, spacing) * settings.z * (0.045f + 0.1f * (1.0f - abs(2.0f * luma - 1.0f)));
+    }
+    return lookOutput(color, image.a);
+}
+
+// settings: x = background darkness, y = heat (red to orange), z = contrast.
+[[stitchable]] float4 crimsonLook(coreimage::sample_t image, coreimage::sample_t matte, float3 settings) {
+    const float luma = lookedLuma(displayColor(image));
+    const float person = studioPersonAlpha(matte);
+    const float tone = filmCurve(luma, 0.3f + 0.5f * settings.z);
+    // You, lit hot: black, deep red, red-orange, then pale gold in the brightest light.
+    const float3 deepRed = float3(0.42f, 0.03f, 0.04f);
+    const float3 hot = mix(float3(0.82f, 0.10f, 0.07f), float3(1.0f, 0.42f, 0.12f), settings.y);
+    float3 body;
+    if (tone < 0.35f) {
+        body = mix(float3(0.03f, 0.0f, 0.005f), deepRed, tone / 0.35f);
+    } else if (tone < 0.75f) {
+        body = mix(deepRed, hot, (tone - 0.35f) / 0.4f);
+    } else {
+        body = mix(hot, float3(1.0f, 0.9f, 0.68f), (tone - 0.75f) / 0.25f);
+    }
+    // The room sinks into deep red darkness.
+    const float3 room = float3(0.40f, 0.025f, 0.035f) * pow(tone, 1.2f) * (1.0f - 0.75f * settings.x)
+        + float3(0.02f, 0.0f, 0.004f);
+    return lookOutput(mix(room, body, person), image.a);
+}
+
+// settings: x = depth, y = undertone (warm to cool), z = sheen.
+[[stitchable]] float4 skinToneLook(coreimage::sample_t image, coreimage::sample_t closeImage,
+                                   coreimage::sample_t broadImage, coreimage::sample_t matte, float3 settings) {
+    const float person = studioPersonAlpha(matte);
+    if (person <= 0.0f || settings.x <= 0.0f) { return image; }
 
     const float3 base = displayColor(image);
     const float3 close = displayColor(closeImage);
-    const float skin = smoothstep(0.12f, 0.45f, max(stageSkinKey(base), stageSkinKey(close)));
-    if (skin <= 0.0f) { return image; }
-
+    const float3 broad = displayColor(broadImage);
     const float luma = lookedLuma(base);
     const float closeLuma = lookedLuma(close);
-    const float broadLuma = lookedLuma(displayColor(broadImage));
-    const float crease = smoothstep(0.03f, 0.3f, -(closeLuma - broadLuma) / max(broadLuma, 0.16f));
+    const float broadLuma = lookedLuma(broad);
+    const float closeSkin = stageSkinKey(close);
+    const float spread = max(base.r, max(base.g, base.b)) - min(base.r, min(base.g, base.b));
+    // Highlights with little color are shine on the skin.
+    const float specular = (1.0f - smoothstep(0.02f, 0.12f, spread)) * smoothstep(0.03f, 0.14f, luma - closeLuma);
+    // The blurred skin key fills small gaps (bright spots, shadowed creases) so the tone stays even.
+    const float coverage = person * max(max(stageSkinKey(base), 0.9f * closeSkin),
+                                        max(0.8f * stageSkinKey(broad) * smoothstep(0.5f, 0.9f, matte.r),
+                                            0.6f * specular * closeSkin));
+    if (coverage <= 0.0f) { return image; }
 
-    // Leaf is laid in irregular sheets with ragged edges. It tears at the seams, near the outline
-    // and in the deepest creases, where the skin shows through.
-    const float2 p = (destination.coord() - subject.xy) / subject.z;
-    const float torn = marbleNoise(p * 31.0f) * 0.6f + marbleNoise(p * 83.0f + 7.0f) * 0.4f;
-    const float2 warp = float2(marbleNoise(p * 3.1f + 11.0f), marbleNoise(p * 3.1f + 23.0f)) - 0.5f;
-    const float seam = leafSeam(p * 7.0f + warp * 0.8f);
-    const float seamWidth = mix(0.16f, 0.015f, settings.x) * (0.5f + torn);
-    const float seamBare = 1.0f - smoothstep(seamWidth, seamWidth + 0.02f, seam);
-    const float edge = inset.r + (torn - 0.5f) * 0.12f;
-    const float edgeBare = 1.0f - smoothstep(mix(0.92f, 0.55f, settings.x), mix(0.97f, 0.62f, settings.x), edge);
-    const float creaseBare = smoothstep(mix(0.1f, 0.6f, settings.x), mix(0.2f, 0.75f, settings.x),
-                                        crease + (torn - 0.5f) * 0.2f);
-    const float leaf = 1.0f - max(seamBare, max(edgeBare, creaseBare));
-    if (leaf <= 0.0f) { return image; }
+    // Darken by a constant ratio so every shadow, highlight and pore keeps its relative contrast.
+    const float darken = mix(1.0f, 0.42f, settings.x);
+    const float lift = smoothstep(0.05f, 0.3f, (luma - broadLuma) / max(broadLuma, 0.16f)) * smoothstep(0.35f, 0.8f, luma);
+    // Shine keeps more of its brightness, as on real darker skin.
+    const float shine = clamp(specular + lift * 0.6f, 0.0f, 1.0f) * settings.z;
+    const float newLuma = luma * mix(darken, mix(darken, 1.0f, 0.7f), shine);
 
-    // Thin leaf follows the skin's shape but reflects like metal, with fine crinkles catching the light.
-    const float relief = clamp(luma - closeLuma, -0.12f, 0.12f);
-    const float crinkle = (marbleNoise(p * 70.0f) - 0.5f) * 0.65f + (marbleNoise(p * 170.0f + 5.0f) - 0.5f) * 0.35f;
-    const float tone = clamp(closeLuma + relief * 1.2f + crinkle * settings.z * (0.12f + 0.35f * closeLuma), 0.0f, 1.0f);
-    const float reflected = pow(tone, mix(1.1f, 1.7f, settings.y));
-    const float3 deep = float3(0.24f, 0.14f, 0.035f);
-    const float3 gold = float3(0.86f, 0.63f, 0.24f);
-    const float3 bright = float3(1.0f, 0.95f, 0.74f);
-    float3 color = reflected < 0.55f ? mix(deep, gold, reflected / 0.55f)
-        : mix(gold, bright, (reflected - 0.55f) / 0.45f);
-    const float glint = smoothstep(mix(0.9f, 0.7f, settings.y), 1.0f, tone + crinkle * settings.z * 0.25f);
-    color += float3(1.0f, 0.95f, 0.8f) * glint * settings.y * 0.35f;
-    return mix(image, lookOutput(color, image.a), person * skin * leaf);
+    // Replace the broad skin color with the new complexion, but keep the fine color variation
+    // (blush, veins, shadows) on top so it doesn't look painted.
+    const float3 pigment = mix(float3(0.62f, 0.42f, 0.28f), float3(0.46f, 0.33f, 0.28f), settings.y);
+    const float3 ownChroma = base - luma;
+    const float3 fineChroma = ownChroma - (close - closeLuma);
+    const float3 newChroma = mix(ownChroma * darken, pigmentChroma(pigment, newLuma) + fineChroma * darken,
+                                 smoothstep(0.0f, 0.6f, settings.x)) * (1.0f - 0.6f * shine);
+    return mix(image, lookOutput(float3(newLuma) + newChroma, image.a), coverage);
+}
+
+// settings: x = line weight, y = shading, z = muscle lines.
+[[stitchable]] float4 animeBodyLook(coreimage::sample_t paint, coreimage::sample_t flatImage,
+                                    coreimage::sample_t midImage, coreimage::sample_t regionImage,
+                                    coreimage::sample_t edges, coreimage::sample_t matte,
+                                    coreimage::sample_t matteSoft, float3 settings) {
+    const float3 flat = displayColor(flatImage);
+    const float3 region = displayColor(regionImage);
+    const float flatLuma = lookedLuma(flat);
+    const float regionLuma = lookedLuma(region);
+    const float person = studioPersonAlpha(matte);
+    const float skin = person * smoothstep(0.08f, 0.35f, max(stageSkinKey(flat), stageSkinKey(region)));
+
+    // Cel shading, judged against the surrounding area so the shadow shapes follow each muscle's form.
+    const float ratio = flatLuma / max(regionLuma, 0.06f);
+    const float cut = mix(0.80f, 0.93f, settings.y);
+    const float lit = smoothstep(cut - 0.025f, cut + 0.025f, ratio) * smoothstep(0.07f, 0.12f, flatLuma);
+    const float deep = max(1.0f - smoothstep(cut - 0.245f, cut - 0.195f, ratio), 1.0f - smoothstep(0.04f, 0.07f, flatLuma));
+    const float shineSpot = smoothstep(1.16f, 1.2f, ratio) * smoothstep(0.5f, 0.56f, flatLuma);
+
+    // Skin: flat colors in the person's own skin tone, with a light, a shadow and a deep shadow.
+    const float skinLevel = clamp(regionLuma * 1.12f + 0.05f, 0.25f, 0.92f);
+    const float3 skinLit = float3(skinLevel)
+        + (flat - flatLuma) * clamp(skinLevel / max(flatLuma, 0.05f), 0.5f, 1.6f) * 1.15f;
+    const float3 skinShadow = skinLit * mix(float3(0.80f, 0.66f, 0.70f), float3(0.70f, 0.55f, 0.62f), settings.y);
+    float3 skinColor = mix(skinShadow, skinLit, lit);
+    skinColor = mix(skinColor, skinLit * float3(0.52f, 0.38f, 0.45f), deep);
+    skinColor = mix(skinColor, skinLit + (1.0f - skinLit) * 0.45f, shineSpot);
+
+    // Everything else: posterized, a little more saturated, cool shadows and warm lights.
+    const float bands = flatLuma * 4.0f;
+    const float tone = mix(flatLuma, (floor(bands) + smoothstep(0.42f, 0.58f, fract(bands))) / 4.0f, 0.75f);
+    float3 color = float3(tone) + (flat - flatLuma) * 1.25f
+        + mix(float3(0.01f, 0.02f, 0.05f), float3(0.05f, 0.03f, -0.01f), tone) * 0.6f;
+    color = mix(color, skinColor, skin);
+
+    // Lines: a bold outline around the body, finer lines for features and folds, muscle lines on skin.
+    const float outline = smoothstep(0.15f, 0.4f, matteSoft.r) * (1.0f - smoothstep(0.6f, 0.85f, matteSoft.r));
+    const float cutoff = mix(0.1f, 0.04f, settings.x) * mix(1.8f, 1.0f, person);
+    const float feature = smoothstep(cutoff, cutoff * 2.2f, edges.r) * (1.0f - 0.5f * skin);
+    if (settings.z > 0.0f) {
+        const float midLuma = lookedLuma(displayColor(midImage));
+        const float valley = (midLuma - flatLuma) / max(midLuma, 0.1f);
+        const float muscle = smoothstep(mix(0.2f, 0.08f, settings.z), mix(0.3f, 0.15f, settings.z), valley) * skin;
+        color = mix(color, skinLit * float3(0.32f, 0.2f, 0.24f), muscle * 0.85f);
+    }
+    color = mix(color, float3(0.07f, 0.05f, 0.09f), max(outline * step(0.01f, settings.x), feature) * 0.92f);
+    return lookOutput(color, paint.a);
 }

@@ -14,9 +14,16 @@ enum StudioStyle: Int {
     case stageTan = 9
     case marbleStatue = 10
     case bodyOil = 11
-    case pump = 12
     case bronzeStatue = 13
-    case goldLeaf = 14
+    case onyx = 15
+    case blackGold = 16
+    case blockbuster = 17
+    case colorPop = 18
+    case spartan = 19
+    case goldenEra = 20
+    case crimson = 21
+    case anime = 22
+    case skinTone = 23
 
     var controls: (amount: String, palette: String, detail: String) {
         switch self {
@@ -32,15 +39,23 @@ enum StudioStyle: Int {
         case .stageTan: return ("Tan depth", "Sheen", "Definition")
         case .marbleStatue: return ("Relief", "Stone tone", "Veining")
         case .bodyOil: return ("Gloss", "Shine spread", "Highlight warmth")
-        case .pump: return ("Fullness", "Flush", "Veins")
         case .bronzeStatue: return ("Polish", "Patina", "Surface detail")
-        case .goldLeaf: return ("Coverage", "Shine", "Crinkle")
+        case .onyx: return ("Polish", "Edge light", "Surface detail")
+        case .blackGold: return ("Polish", "Gold lines", "Surface detail")
+        case .blockbuster: return ("Grade", "Teal", "Contrast")
+        case .colorPop: return ("Body color", "Dim background", "Contrast")
+        case .spartan: return ("Grit", "Bronze", "Grain")
+        case .goldenEra: return ("Fade", "Warmth", "Grain")
+        case .crimson: return ("Darkness", "Heat", "Contrast")
+        case .anime: return ("Line weight", "Shading", "Muscle lines")
+        case .skinTone: return ("Depth", "Undertone", "Sheen")
         }
     }
 
     var usesPersonMatte: Bool {
         switch self {
-        case .stageTan, .bodyOil, .marbleStatue, .blackoutStudio, .liquidChrome, .pump, .bronzeStatue, .goldLeaf:
+        case .stageTan, .bodyOil, .marbleStatue, .blackoutStudio, .liquidChrome, .bronzeStatue, .onyx, .blackGold,
+             .blockbuster, .colorPop, .spartan, .goldenEra, .crimson, .anime, .skinTone:
             return true
         default: return false
         }
@@ -54,9 +69,16 @@ enum StudioStyle: Int {
         case .stageTan: return StudioTuning(amount: 0.55, palette: 0.25, detail: 0.70)
         case .marbleStatue: return StudioTuning(amount: 0.65, palette: 0, detail: 0.35)
         case .bodyOil: return StudioTuning(amount: 0.70, palette: 0.40, detail: 0.25)
-        case .pump: return StudioTuning(amount: 0.60, palette: 0.35, detail: 0.45)
         case .bronzeStatue: return StudioTuning(amount: 0.60, palette: 0.35, detail: 0.50)
-        case .goldLeaf: return StudioTuning(amount: 0.75, palette: 0.55, detail: 0.45)
+        case .onyx: return StudioTuning(amount: 0.60, palette: 0.50, detail: 0.45)
+        case .blackGold: return StudioTuning(amount: 0.55, palette: 0.50, detail: 0.40)
+        case .blockbuster: return StudioTuning(amount: 0.85, palette: 0.50, detail: 0.50)
+        case .colorPop: return StudioTuning(amount: 0.50, palette: 0.30, detail: 0.50)
+        case .spartan: return StudioTuning(amount: 0.60, palette: 0.50, detail: 0.40)
+        case .goldenEra: return StudioTuning(amount: 0.50, palette: 0.55, detail: 0.45)
+        case .crimson: return StudioTuning(amount: 0.60, palette: 0.45, detail: 0.50)
+        case .anime: return StudioTuning(amount: 0.55, palette: 0.50, detail: 0.50)
+        case .skinTone: return StudioTuning(amount: 0.50, palette: 0.35, detail: 0.50)
         default: return StudioTuning()
         }
     }
@@ -108,9 +130,15 @@ enum StudioLooks {
     private static let stageTanKernel = makeKernel("stageTanLook")
     private static let marbleKernel = makeKernel("marbleStatueLook")
     private static let bodyOilKernel = makeKernel("bodyOilLook")
-    private static let pumpKernel = makeKernel("pumpLook")
     private static let bronzeKernel = makeKernel("bronzeStatueLook")
-    private static let goldLeafKernel = makeKernel("goldLeafLook")
+    private static let onyxKernel = makeKernel("onyxLook")
+    private static let blockbusterKernel = makeKernel("blockbusterLook")
+    private static let colorPopKernel = makeKernel("colorPopLook")
+    private static let spartanKernel = makeKernel("spartanLook")
+    private static let goldenEraKernel = makeKernel("goldenEraLook")
+    private static let crimsonKernel = makeKernel("crimsonLook")
+    private static let animeKernel = makeKernel("animeBodyLook")
+    private static let skinToneKernel = makeKernel("skinToneLook")
     private static let anchor = SubjectAnchor()
 
     static func apply(_ style: StudioStyle, to image: CIImage, tuning: StudioTuning,
@@ -172,14 +200,6 @@ enum StudioLooks {
             let surrounding = blur(image, fraction: 0.025 + tuning.palette * 0.010)
             let settings = CIVector(x: CGFloat(tuning.amount), y: CGFloat(tuning.palette), z: CGFloat(tuning.detail))
             return kernel.apply(extent: extent, arguments: [image, surface, surrounding, matte, settings]) ?? image
-        case .pump:
-            guard let matte = personMatte?.image, let kernel = pumpKernel,
-                  tuning.amount > 0 || tuning.palette > 0 || tuning.detail > 0 else { return image }
-            let close = blur(image, fraction: 0.0055)
-            let broad = blur(image, fraction: 0.033)
-            let fine = tuning.detail > 0 ? blur(image, fraction: 0.0013, maximumDimension: 1600) : close
-            let settings = CIVector(x: CGFloat(tuning.amount), y: CGFloat(tuning.palette), z: CGFloat(tuning.detail))
-            return kernel.apply(extent: extent, arguments: [image, close, broad, fine, matte, settings]) ?? image
         case .bronzeStatue:
             guard let matte = personMatte, let center = matte.subjectCenter, let kernel = bronzeKernel else { return image }
             let close = blur(image, fraction: 0.004)
@@ -187,21 +207,115 @@ enum StudioLooks {
             let settings = CIVector(x: CGFloat(tuning.amount), y: CGFloat(tuning.palette), z: CGFloat(tuning.detail))
             let subject = anchor.texture(following: center, in: extent)
             return kernel.apply(extent: extent, arguments: [image, close, broad, matte.image, settings, subject]) ?? image
-        case .goldLeaf:
-            guard let matte = personMatte, let center = matte.subjectCenter, let kernel = goldLeafKernel else { return image }
+        case .onyx, .blackGold:
+            guard let matte = personMatte?.image, let kernel = onyxKernel else { return image }
+            let gold = style == .blackGold
             let close = blur(image, fraction: 0.004)
-            let broad = blur(image, fraction: 0.03)
-            let inset = blur(matte.image, fraction: 0.025)
-            let settings = CIVector(x: CGFloat(tuning.amount), y: CGFloat(tuning.palette), z: CGFloat(tuning.detail))
-            let subject = anchor.texture(following: center, in: extent)
-            return kernel.apply(extent: extent, arguments: [image, close, broad, matte.image, inset, settings,
-                                                            subject]) ?? image
+            let line = gold ? blur(image, fraction: 0.006) : close
+            let mid = gold ? blur(image, fraction: 0.02) : close
+            let rims = edges(image, fraction: 0.006, intensity: 4)
+            let settings = CIVector(x: CGFloat(tuning.amount), y: gold ? 0.3 : CGFloat(tuning.palette),
+                                    z: CGFloat(tuning.detail), w: gold ? CGFloat(max(tuning.palette, 0.001)) : 0)
+            return kernel.apply(extent: extent, arguments: [image, close, line, mid, rims, matte, settings]) ?? image
+        case .blockbuster:
+            guard let kernel = blockbusterKernel else { return image }
+            let close = blur(image, fraction: 0.0055)
+            let broad = blur(image, fraction: 0.033)
+            return kernel.apply(extent: extent, arguments: [image, close, broad, personMask(personMatte, extent),
+                                                            controlVector(tuning)]) ?? image
+        case .colorPop:
+            guard let kernel = colorPopKernel else { return image }
+            let close = blur(image, fraction: 0.0055)
+            return kernel.apply(extent: extent, arguments: [image, close, personMask(personMatte, extent),
+                                                            controlVector(tuning)]) ?? image
+        case .spartan:
+            guard let kernel = spartanKernel else { return image }
+            let close = blur(image, fraction: 0.0055)
+            let broad = blur(image, fraction: 0.033)
+            return kernel.apply(extent: extent, arguments: [image, close, broad, personMask(personMatte, extent),
+                                                            controlVector(tuning, grainPhase: grainPhase),
+                                                            frameVector(extent)]) ?? image
+        case .goldenEra:
+            guard let kernel = goldenEraKernel else { return image }
+            let halo = blur(image, fraction: 0.02, threshold: 0.5)
+            let close = blur(image, fraction: 0.0055)
+            return kernel.apply(extent: extent, arguments: [image, halo, close, personMask(personMatte, extent),
+                                                            controlVector(tuning, grainPhase: grainPhase),
+                                                            frameVector(extent)]) ?? image
+        case .crimson:
+            guard let kernel = crimsonKernel else { return image }
+            return kernel.apply(extent: extent, arguments: [image, personMask(personMatte, extent), controlVector(tuning)]) ?? image
+        case .skinTone:
+            guard tuning.amount > 0, let matte = personMatte?.image, let kernel = skinToneKernel else { return image }
+            let close = blur(image, fraction: 0.0055)
+            let broad = blur(image, fraction: 0.033)
+            return kernel.apply(extent: extent, arguments: [image, close, broad, matte, controlVector(tuning)]) ?? image
+        case .anime:
+            return anime(image, tuning: tuning, matte: personMatte?.image)
         }
 
         let settings = CIVector(x: CGFloat(style.rawValue), y: CGFloat(tuning.amount),
                                 z: CGFloat(tuning.palette), w: CGFloat(tuning.detail))
         let frame = CIVector(x: extent.minX, y: extent.minY, z: shortSide, w: extent.height)
         return effectKernel?.apply(extent: extent, arguments: [image, detail, halo, settings, frame]) ?? image
+    }
+
+    /// Draws the frame as anime: cel-shaded skin in your own tone, an outline around your body,
+    /// muscle lines from your real shading, and a softer painted background.
+    private static func anime(_ image: CIImage, tuning: StudioTuning, matte: CIImage?) -> CIImage {
+        guard let kernel = animeKernel else { return image }
+        let extent = image.extent
+        let scale = min(1, 1152 / max(extent.width, extent.height))
+        let shrink = CGAffineTransform(scaleX: scale, y: scale)
+        let working = image.transformed(by: shrink)
+        let area = working.extent
+        let paint = working.clampedToExtent().applyingFilter("CINoiseReduction", parameters: [
+            "inputNoiseLevel": 0.06, "inputSharpness": 0.1
+        ]).cropped(to: area)
+        let flat = blur(paint, fraction: 0.004)
+        let mid = blur(paint, fraction: 0.016)
+        let region = blur(paint, fraction: 0.08)
+        let lines = paint.clampedToExtent()
+            .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0])
+            .applyingFilter("CIEdges", parameters: [kCIInputIntensityKey: 2.0])
+            .cropped(to: area)
+        let person = matte?.transformed(by: shrink).cropped(to: area) ?? CIImage(color: .black).cropped(to: area)
+        let outline = blur(person, fraction: 0.002 + tuning.amount * 0.006)
+        let drawn = kernel.apply(extent: area, arguments: [paint, flat, mid, region, lines, person, outline,
+                                                           controlVector(tuning)]) ?? paint
+        return drawn.transformed(by: CGAffineTransform(scaleX: 1 / scale, y: 1 / scale)).cropped(to: extent)
+    }
+
+    private static func controlVector(_ tuning: StudioTuning) -> CIVector {
+        CIVector(x: CGFloat(tuning.amount), y: CGFloat(tuning.palette), z: CGFloat(tuning.detail))
+    }
+
+    private static func controlVector(_ tuning: StudioTuning, grainPhase: Double) -> CIVector {
+        CIVector(x: CGFloat(tuning.amount), y: CGFloat(tuning.palette), z: CGFloat(tuning.detail), w: CGFloat(grainPhase))
+    }
+
+    private static func frameVector(_ extent: CGRect) -> CIVector {
+        CIVector(x: extent.minX, y: extent.minY, z: extent.width, w: extent.height)
+    }
+
+    /// The person matte, or an empty one so a grade still works on the whole frame without it.
+    private static func personMask(_ matte: PersonMatteFrame?, _ extent: CGRect) -> CIImage {
+        matte?.image ?? CIImage(color: .black).cropped(to: extent)
+    }
+
+    /// Edge strength from a lightly blurred copy, so only shapes (not skin texture) register.
+    private static func edges(_ image: CIImage, fraction: Double, intensity: Double) -> CIImage {
+        let extent = image.extent
+        let scale = min(1, 720 / max(extent.width, extent.height))
+        let reduced = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let radius = min(reduced.extent.width, reduced.extent.height) * CGFloat(fraction)
+        return reduced.clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
+            .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0])
+            .applyingFilter("CIEdges", parameters: [kCIInputIntensityKey: intensity])
+            .cropped(to: reduced.extent)
+            .transformed(by: CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
+            .cropped(to: extent)
     }
 
     private static func highlights(_ image: CIImage, style: StudioStyle, spread: Double) -> CIImage {

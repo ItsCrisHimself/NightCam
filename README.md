@@ -14,7 +14,7 @@ In **LiDAR → Adjust**, choose **Lines** for repeating depth contours or **Swee
 
 ## Filters
 
-Open **Adjust** and choose **Anime**, **Anime Negative**, **Neon Ink**, **Soft Portrait**, or a classic preset. Use **Filter strength**, **Saturation**, **Contrast**, **Warmth**, and **Exposure** in the same row. Tuning also works with **Original**. The live preview shows the look applied to saved photos and video.
+Open **Adjust** and choose **Anime**, **Anime Negative**, **Neon Ink**, **Soft Portrait**, or a classic preset. **Anime** draws you as an anime character: cel-shaded skin in your own tone, a bold outline around your body, and muscle lines taken from your real shading, over a softer painted background. Set **Line weight**, **Shading**, and **Muscle lines**. Use **Filter strength**, **Saturation**, **Contrast**, **Warmth**, and **Exposure** in the same row. Tuning also works with **Original**. The live preview shows the look applied to saved photos and video.
 
 The **Studio** presets add cinematic color and glow (**Night City**), fluorescent color (**Blacklight**), false-color foliage (**Infrared Film**), printed dots and grain (**Risograph**), RGB split and scan lines (**Hologram**), and tinted bloom (**Dreamglass**). The chosen preset’s own controls appear first in the row. Each Studio preset keeps its own settings while NightCam is open.
 
@@ -26,11 +26,19 @@ Use **Vascular Detail** under Stage Tan to bring out fine lines already visible 
 
 **Body Oil** adds glossy highlights to visible skin. Set **Gloss** for strength, **Shine spread** for tight or broad highlights, and **Highlight warmth** for a cooler or warmer reflection.
 
-**Pump** makes you look like you just finished a workout while staying true to the shot. **Fullness** rounds out lit muscle bellies and deepens the separations between them, **Flush** adds blood color to the skin, and **Veins** brings out veins and striations already visible.
+**Bronze Statue** turns your body into cast bronze using your real pose and shading. **Polish** sets how shiny the highlights on the muscle peaks get, **Patina** adds green-blue weathering in the creases, and **Surface detail** keeps or softens fine skin texture. The patina stays pinned to your body as you move.
 
-**Bronze Statue** turns your body into cast bronze using your real pose and shading. **Polish** sets how shiny the highlights on the muscle peaks get, **Patina** adds green-blue weathering in the creases, and **Surface detail** keeps or softens fine skin texture.
+**Onyx** turns you into polished black stone. **Polish** sets the sharp reflections, **Edge light** traces the edge of each muscle, and **Surface detail** keeps or softens fine texture. **Black Gold** is Onyx with thin gold lines in your muscle separations; **Gold lines** sets how many show.
 
-**Gold Leaf** covers your skin in thin sheets of gold leaf. Real skin shows through at the seams, near your outline, and in deep creases. **Coverage** sets how much of you is covered, **Shine** how reflective the gold is, and **Crinkle** how wrinkled the leaf looks. The patina and the leaf stay pinned to your body as you move.
+**Skin Tone** gives your skin a darker complexion while keeping its detail, shadows, and shine. **Depth** sets how dark, **Undertone** goes from warm golden-brown to a cooler deep brown, and **Sheen** keeps highlights bright the way they show on darker skin.
+
+Cinematic grades, each aware of where you are in the frame:
+
+- **Blockbuster**: warm bronzed skin against a cool teal world. Set **Grade**, **Teal**, and **Contrast**.
+- **Color Pop**: black and white everywhere except you. Set **Body color**, **Dim background**, and **Contrast**.
+- **Spartan**: gritty, high-contrast war-movie film with muted bronzed skin and crushed shadows. Set **Grit**, **Bronze**, and **Grain**.
+- **Golden Era**: warm, grainy 1970s film with faded blacks and a red glow around highlights. Set **Fade**, **Warmth**, and **Grain**.
+- **Crimson**: the room sinks into red darkness while you're lit hot red-orange. Set **Darkness**, **Heat**, and **Contrast**.
 
 ## Waist & Belly
 
