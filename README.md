@@ -48,12 +48,12 @@ Turn on **Follow hips** in **Manual** to move the target with your hips while us
 
 Choose **Auto** in the same menu to follow the torso outline with on-device Apple Vision. Frame your shoulders and hips for Auto. Both modes apply to the live preview and saved media. Set strength to **Off** to turn the effect off.
 
-
 ## Abs
 
 In Photo or Video, tap **Adjust** and raise **Abs** to shade a six-pack onto your stomach. While an Abs control is selected, a box appears: drag it onto your stomach and use **Abs width** and **Abs height** so it runs from just under your chest to your belt line. **Cut depth** sets how deep and sharp the separations look, and **Pack** chooses a 4-, 6-, or 8-pack. Turn on **Abs follow hips** to keep the abs on your stomach as you move; drag the box to shift it relative to your hips.
 
 Abs only darken and brighten your real skin, so your own color, texture, and lighting stay underneath. They're lit as if from above, so they look most natural facing the camera with overhead light. They're painted shading rather than real shape, so they're less convincing turned sideways. Abs work with Waist & Belly and with any filter, and they're saved in photos and videos.
+
 ## If NightCam closes unexpectedly
 
 On the next launch, a banner says what NightCam was doing when it closed and, when available, the system's reason. Tap × to dismiss it. This stays on the phone.
