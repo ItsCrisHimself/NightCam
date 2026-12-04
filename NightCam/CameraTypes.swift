@@ -55,6 +55,7 @@ enum CameraEvent {
     case depthReading(LidarReading)
     case torsoTracking(TorsoTrackingStatus)
     case followedWaist(CGPoint?)
+    case followedAbs(CGPoint?)
     case notice(String, isError: Bool)
 }
 

@@ -118,6 +118,12 @@ private final class HipLocator {
 }
 
 final class HipFollower {
+    struct Update {
+        let anchor: HipAnchor?
+        let visibility: Double
+        let status: TorsoTrackingStatus
+    }
+
     private let captureQueue: DispatchQueue
     private let analysisQueue = DispatchQueue(label: "com.nightcam.hips", qos: .userInitiated)
     private let locator = HipLocator()
@@ -147,8 +153,8 @@ final class HipFollower {
         analysisQueue.async { [weak self] in self?.locator.reset() }
     }
 
-    func update(_ pixels: CVPixelBuffer, aspect: Double, settings: ManualTorsoTarget)
-        -> (center: CGPoint?, visibility: Double, status: TorsoTrackingStatus) {
+    /// `preferred` is a rough hip position in UI coordinates, used to pick the right person at first.
+    func update(_ pixels: CVPixelBuffer, aspect: Double, preferred: CGPoint) -> Update {
         let now = ProcessInfo.processInfo.systemUptime
         let age = now - measuredAt
         let elapsed = min(0.12, max(1 / 120.0, now - lastFrame))
@@ -156,14 +162,14 @@ final class HipFollower {
         if !pending, now >= nextAnalysis {
             let prior = age < 0.70 ? target : nil
             analyze(pixels, aspect: aspect, previous: prior, preferred: prior?.joint ??
-                    SIMD2(Double(settings.center.x), Double(settings.center.y) + 0.035), at: now)
+                    SIMD2(Double(preferred.x), Double(preferred.y)), at: now)
         }
 
         let desired = target == nil ? 0 : min(1, max(0, (0.68 - age) / 0.33))
         visibility += (desired - visibility) * (1 - exp(-elapsed / 0.065))
         guard let target = target, visibility > 0.012 else {
             displayed = nil
-            return (nil, 0, .searching)
+            return Update(anchor: nil, visibility: 0, status: .searching)
         }
         var position = displayed ?? target
         let delta = target.joint - position.joint
@@ -174,7 +180,7 @@ final class HipFollower {
         }
         position.waistLift += (target.waistLift - position.waistLift) * (1 - exp(-elapsed / 0.23))
         displayed = position
-        return (position.target(offset: settings.followOffset), visibility, age < 0.35 ? .tracking : .searching)
+        return Update(anchor: position, visibility: visibility, status: age < 0.35 ? .tracking : .searching)
     }
 
     private func analyze(_ pixels: CVPixelBuffer, aspect: Double, previous: HipAnchor?,
@@ -199,18 +205,24 @@ final class HipFollower {
         }
     }
 
-    static func reshapePhoto(_ image: CIImage, settings: TorsoReshapeSettings, reference: HipAnchor?) -> CIImage? {
+    /// Finds the hips in a still photo, starting from the live preview's last position when it matches.
+    static func photoAnchor(for image: CIImage, preferred: CGPoint, reference: HipAnchor?) -> HipAnchor? {
         let size = image.extent.size
-        guard size.width > 0, size.height > 0, TorsoWarp.isManualAvailable else { return nil }
+        guard size.width > 0, size.height > 0 else { return nil }
         let aspect = Double(size.height / size.width)
         let previous = reference.flatMap { abs($0.aspect - aspect) < 0.07 ? $0 : nil }
         let scale = min(1, 1152 / max(size.width, size.height))
         let normalized = image.transformed(by: CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
                                                                 tx: -image.extent.minX * scale, ty: -image.extent.minY * scale))
         let handler = VNImageRequestHandler(ciImage: normalized, orientation: .up)
-        let preferred = previous?.joint ?? SIMD2(Double(settings.manual.center.x), Double(settings.manual.center.y) + 0.035)
-        guard let anchor = HipLocator().locate(in: handler, aspect: aspect, near: preferred, previous: previous)
-            ?? previous else { return nil }
+        let start = previous?.joint ?? SIMD2(Double(preferred.x), Double(preferred.y))
+        return HipLocator().locate(in: handler, aspect: aspect, near: start, previous: previous) ?? previous
+    }
+
+    static func reshapePhoto(_ image: CIImage, settings: TorsoReshapeSettings, reference: HipAnchor?) -> CIImage? {
+        guard TorsoWarp.isManualAvailable else { return nil }
+        let preferred = CGPoint(x: settings.manual.center.x, y: settings.manual.center.y + 0.035)
+        guard let anchor = photoAnchor(for: image, preferred: preferred, reference: reference) else { return nil }
         return TorsoWarp.applyManual(to: image, settings: settings,
                                     following: anchor.target(offset: settings.manual.followOffset))
     }

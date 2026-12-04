@@ -17,11 +17,15 @@ final class CameraModel: ObservableObject {
     @Published var crashReport: String?
     @Published private(set) var torsoTracking = TorsoTrackingStatus.off
     @Published private(set) var followedWaist: CGPoint?
+    @Published private(set) var followedAbs: CGPoint?
     @Published var look = CameraLook() {
         didSet { engine.setLook(look) }
     }
     @Published var reshape = TorsoReshapeSettings() {
         didSet { engine.setReshape(reshape) }
+    }
+    @Published var absSettings = AbsSettings() {
+        didSet { engine.setAbs(absSettings) }
     }
     @Published var exposure = LongExposureSettings() {
         didSet { engine.setExposureSettings(exposure) }
@@ -44,6 +48,7 @@ final class CameraModel: ObservableObject {
             case let .depthReading(reading): self.depthReading = reading
             case let .torsoTracking(status): self.torsoTracking = status
             case let .followedWaist(center): self.followedWaist = center
+            case let .followedAbs(center): self.followedAbs = center
             case let .notice(message, isError): self.notice = Notice(message: message, isError: isError)
             }
         }
@@ -72,12 +77,20 @@ struct CameraView: View {
         case saturation, contrast, warmth, exposure, intensity
         case effectAmount, effectPalette, effectDetail, vascular, metalFinish, tanTone
         case waist, waistMode, followHips, targetWidth, targetHeight, bodyPosition, trackHeight
+        case absStrength, absDepth, absRows, absFollow, absWidth, absHeight
         case lidarView, lidarRange, relief, smoothing, detail, lidarSmooth, lineSpacing, lineThickness, sweepSpeed, sweepWidth, overlay
         case stacking, duration, farFocus
 
         var isWaist: Bool {
             switch self {
             case .waist, .waistMode, .followHips, .targetWidth, .targetHeight, .bodyPosition, .trackHeight: return true
+            default: return false
+            }
+        }
+
+        var isAbs: Bool {
+            switch self {
+            case .absStrength, .absDepth, .absRows, .absFollow, .absWidth, .absHeight: return true
             default: return false
             }
         }
@@ -93,6 +106,7 @@ struct CameraView: View {
     @State private var showAdjustments = false
     @State private var selectedControl: AdjustControl?
     @State private var manualDragCenter: CGPoint?
+    @State private var absDragCenter: CGPoint?
 
     private let panel = Color(red: 0.098, green: 0.111, blue: 0.129)
     private let accent = Color(red: 1, green: 0.77, blue: 0.39)
@@ -212,6 +226,9 @@ struct CameraView: View {
                 if showsManualGuide {
                     manualGuide(in: geometry.size)
                 }
+                if showsAbsGuide {
+                    absGuide(in: geometry.size)
+                }
                 if !viewOnly, showsDepthReadout {
                     Image(systemName: "scope")
                         .font(.system(size: 22, weight: .medium))
@@ -238,7 +255,69 @@ struct CameraView: View {
             && (!camera.reshape.isFollowingHips || camera.followedWaist != nil)
     }
 
+    // Only while editing the abs, so the guide doesn't sit over your stomach while you pose.
+    private var showsAbsGuide: Bool {
+        !viewOnly && canEditEffects && camera.mode.supportsReshape && showAdjustments && activeControl?.isAbs == true
+            && (!camera.absSettings.isFollowingHips || camera.followedAbs != nil)
+    }
+
+    private func absGuide(in viewSize: CGSize) -> some View {
+        let frame = framing.imageFrame(imageSize: camera.frameSize, viewSize: viewSize)
+        let follows = camera.absSettings.isFollowingHips
+        let guide = camera.absSettings.guide(in: frame, following: follows ? camera.followedAbs : nil)
+        let center = CGPoint(x: guide.midX, y: guide.midY)
+        return ZStack {
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(.black.opacity(0.48), lineWidth: 3)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14)
+                        .strokeBorder(accent.opacity(0.55), style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
+                }
+                .frame(width: guide.width, height: guide.height)
+                .position(center)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            Path { path in
+                path.move(to: CGPoint(x: guide.midX, y: guide.minY + guide.height * 0.08))
+                path.addLine(to: CGPoint(x: guide.midX, y: guide.maxY - guide.height * 0.1))
+            }
+            .stroke(.white.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [3, 5]))
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            Image(systemName: "plus.viewfinder")
+                .font(.system(size: 19, weight: .semibold))
+                .foregroundStyle(accent)
+                .padding(5)
+                .background(.black.opacity(0.66), in: Circle())
+                .frame(width: 48, height: 48)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .named("viewfinder"))
+                    .onChanged { value in
+                        guard frame.width > 0, frame.height > 0 else { return }
+                        let start = follows ? camera.absSettings.followOffset : imagePoint(at: center, in: viewSize)
+                        let origin = absDragCenter ?? start
+                        absDragCenter = origin
+                        let x = origin.x + value.translation.width / frame.width
+                        let y = origin.y + value.translation.height / frame.height
+                        if follows {
+                            camera.absSettings.followOffset = CGPoint(x: min(0.3, max(-0.3, x)), y: min(0.3, max(-0.4, y)))
+                        } else {
+                            camera.absSettings.center = CGPoint(x: min(1, max(0, x)), y: min(1, max(0, y)))
+                        }
+                    }
+                    .onEnded { _ in absDragCenter = nil })
+                .accessibilityLabel("Abs target")
+                .accessibilityHint(follows ? "Drag to adjust the abs relative to your hips" : "Drag to place the abs on your stomach")
+                .position(center)
+        }
+        .onChange(of: follows) { _ in absDragCenter = nil }
+        .onDisappear { absDragCenter = nil }
+    }
+
     private var alignmentHint: String? {
+        if showsAbsGuide {
+            return "Fit the box from under your chest to your belt line"
+        }
         if !viewOnly, canEditEffects, camera.mode.supportsReshape, camera.reshape.isFollowingHips {
             return camera.torsoTracking == .searching ? "Keep your hips in view" : nil
         }
@@ -463,7 +542,8 @@ struct CameraView: View {
             let waist: [AdjustControl] = camera.reshape.mode == .manual
                 ? [.waist, .waistMode, .followHips, .targetWidth, .targetHeight, .bodyPosition]
                 : [.waist, .waistMode, .trackHeight, .bodyPosition]
-            return look + waist
+            let sixPack: [AdjustControl] = [.absStrength, .absDepth, .absRows, .absFollow, .absWidth, .absHeight]
+            return look + waist + sixPack
         }
     }
 
@@ -517,6 +597,12 @@ struct CameraView: View {
         case .targetHeight: return "Target height"
         case .bodyPosition: return "Body position"
         case .trackHeight: return "Target height"
+        case .absStrength: return "Abs"
+        case .absDepth: return "Cut depth"
+        case .absRows: return "Pack"
+        case .absFollow: return "Abs follow hips"
+        case .absWidth: return "Abs width"
+        case .absHeight: return "Abs height"
         case .lidarView: return "View"
         case .lidarRange: return "Color range"
         case .relief: return "Relief"
@@ -610,6 +696,38 @@ struct CameraView: View {
             profilePicker(selection: manual ? $camera.reshape.manual.profile : $camera.reshape.profile, manual: manual)
         case .trackHeight:
             adjustSlider(control, value: $camera.reshape.height, range: -1...1, step: 0.1) { camera.reshape.height = 0 }
+        case .absStrength:
+            VStack(alignment: .leading, spacing: 0) {
+                if camera.absSettings.isFollowingHips {
+                    Text(camera.followedAbs == nil ? "Finding hips" : "Following hips")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                adjustSlider(control, value: $camera.absSettings.strength, range: 0...1, zeroLabel: "Off") {
+                    camera.absSettings.strength = 0
+                }
+            }
+        case .absDepth:
+            adjustSlider(control, value: $camera.absSettings.depth, range: 0...1) {
+                camera.absSettings.depth = AbsSettings().depth
+            }
+        case .absRows:
+            Picker(controlTitle(control), selection: $camera.absSettings.rows) {
+                ForEach(AbsSettings.rowChoices, id: \.self) { rows in Text("\(rows * 2)-pack").tag(rows) }
+            }
+            .pickerStyle(.segmented)
+        case .absFollow:
+            Toggle("Follow hips", isOn: $camera.absSettings.followHips)
+                .font(.subheadline)
+                .accessibilityHint("Moves the abs with your hips")
+        case .absWidth:
+            adjustSlider(control, value: $camera.absSettings.width, range: AbsSettings.widthRange, step: 0.01) {
+                resetAbsTarget()
+            }
+        case .absHeight:
+            adjustSlider(control, value: $camera.absSettings.height, range: AbsSettings.heightRange, step: 0.01) {
+                resetAbsTarget()
+            }
         case .lidarView:
             Picker(controlTitle(control), selection: $camera.lidar.display) {
                 ForEach(LidarDisplay.allCases) { display in Text(display.rawValue).tag(display) }
@@ -709,6 +827,14 @@ struct CameraView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Reset \(title)")
         }
+    }
+
+    private func resetAbsTarget() {
+        let defaults = AbsSettings()
+        camera.absSettings.center = defaults.center
+        camera.absSettings.width = defaults.width
+        camera.absSettings.height = defaults.height
+        camera.absSettings.followOffset = defaults.followOffset
     }
 
     private func resetManualTarget() {
