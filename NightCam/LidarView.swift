@@ -12,12 +12,14 @@ enum LidarDisplay: String, CaseIterable, Identifiable {
 }
 
 struct LidarSettings {
-    static let ranges = [1, 3, 5]
+    /// Color ranges in meters. Zero means Auto: colors stretch across whatever is in view.
+    static let ranges = [0, 1, 3, 5]
     static let nearestDepth: Float = 0.20
     static let farthestDepth: Float = 5
 
-    var display = LidarDisplay.overlay
-    var range = 5
+    var display = LidarDisplay.depth
+    var range = 0
+    var relief = 0.5
     var smooth = false
     var lineSpacing = 0.35
     var lineThickness = 0.30
@@ -134,54 +136,149 @@ final class DepthSmoother {
     }
 }
 
-enum LidarRenderer {
+enum DepthMath {
+    // A depth jump bigger than this between neighbors is an edge, not a surface.
+    static let edgeJump: Float = 0.15
+
+    /// Meters of depth change per depth sample, ignoring neighbors across an edge.
+    static func slope(_ center: Float, before: Float, beforeGap: Int, after: Float, afterGap: Int) -> Float {
+        let hasBefore = beforeGap > 0 && before > 0 && abs(before - center) < edgeJump
+        let hasAfter = afterGap > 0 && after > 0 && abs(after - center) < edgeJump
+        if hasBefore, hasAfter { return (after - before) / Float(beforeGap + afterGap) }
+        if hasBefore { return (center - before) / Float(beforeGap) }
+        if hasAfter { return (after - center) / Float(afterGap) }
+        return 0
+    }
+
+    static func percentile(_ fraction: Double, histogram: [Int], count: Int, step: Float) -> Float {
+        let rank = Int(Double(count - 1) * fraction)
+        var cumulative = 0
+        for (bin, samples) in histogram.enumerated() {
+            cumulative += samples
+            if cumulative > rank { return (Float(bin) + 0.5) * step }
+        }
+        return LidarSettings.farthestDepth
+    }
+}
+
+/// Depth and Overlay views: distance colors, lit like a 3D surface so shape reads at any distance.
+final class LidarDepthView {
     private static let kernel: CIColorKernel? = ImageKernels.library.flatMap {
         try? CIColorKernel(functionName: "lidarDepthView", fromMetalLibraryData: $0)
     }
+    private static let histogramStep: Float = 0.01
+    private var span: (near: Float, far: Float)?
+    private var lastTime: Double?
 
     static var isAvailable: Bool { kernel != nil }
 
-    static func render(_ depth: DepthFrame, video: CIImage, settings: LidarSettings,
-                       readsDistance: Bool) -> (image: CIImage, reading: LidarReading)? {
+    func reset() {
+        span = nil
+        lastTime = nil
+    }
+
+    func render(_ depth: DepthFrame, video: CIImage, settings: LidarSettings, readsDistance: Bool,
+                at time: Double) -> (image: CIImage, reading: LidarReading)? {
         let width = depth.width
         let height = depth.height
-        guard width > 0, height > 0, video.extent.width > 0, video.extent.height > 0 else { return nil }
+        guard width > 0, height > 0, video.extent.width > 0, video.extent.height > 0,
+              let kernel = Self.kernel else { return nil }
 
-        let stride = MemoryLayout<Float>.stride
-        let far = Float(settings.range)
-        let near = LidarSettings.nearestDepth
-        let inverseSpan = 1 / (far - near)
+        let fixedRange = settings.range > 0
+        let (near, far) = colorSpan(depth, settings: settings, at: time)
+        let inverseSpan = 1 / max(far - near, 0.05)
+        let relief = Float(0.6 + settings.relief * 4.4)
+        // Light from the upper left, toward the camera. Rows run downward, so up is negative y.
+        let lightLength: Float = (0.45 * 0.45 + 0.6 * 0.6 + 1).squareRoot()
+        let lightX: Float = -0.45 / lightLength
+        let lightY: Float = -0.6 / lightLength
+        let lightZ: Float = -1 / lightLength
+        let sampleStride = MemoryLayout<Float>.stride * 4
         var distances = [Float]()
-        var values = Data(count: width * height * stride)
+        var values = Data(count: width * height * sampleStride)
         values.withUnsafeMutableBytes { bytes in
-            let normalized = bytes.bindMemory(to: Float.self)
-            depth.meters.withUnsafeBufferPointer { input in
-                for row in 0..<height {
-                    for column in 0..<width {
-                        let meters = input[row * width + column]
-                        let valid = meters > 0 && meters <= far
-                        normalized[row * width + column] = valid ? 0.10 + 0.90 * max(0, (meters - near) * inverseSpan) : 0
-                        if readsDistance, abs(row - height / 2) <= 2, abs(column - width / 2) <= 2, meters > 0 {
-                            distances.append(meters)
+            let output = bytes.bindMemory(to: Float.self)
+            depth.meters.withUnsafeBufferPointer { meters in
+                for y in 0..<height {
+                    let above = max(y - 2, 0)
+                    let below = min(y + 2, height - 1)
+                    let up = max(y - 1, 0)
+                    let down = min(y + 1, height - 1)
+                    for x in 0..<width {
+                        let index = (y * width + x) * 4
+                        output[index + 3] = 1
+                        let center = meters[y * width + x]
+                        guard center > 0 else { continue }
+                        if readsDistance, abs(y - height / 2) <= 2, abs(x - width / 2) <= 2 { distances.append(center) }
+                        if fixedRange, center > far { continue }
+                        let left = max(x - 2, 0)
+                        let right = min(x + 2, width - 1)
+                        let slopeX = DepthMath.slope(center, before: meters[y * width + left], beforeGap: x - left,
+                                                     after: meters[y * width + right], afterGap: right - x)
+                        let slopeY = DepthMath.slope(center, before: meters[above * width + x], beforeGap: y - above,
+                                                     after: meters[below * width + x], afterGap: below - y)
+                        // One depth sample covers roughly distance / width meters across the frame.
+                        let footprint = center / Float(width)
+                        let gradientX = slopeX / footprint * relief
+                        let gradientY = slopeY / footprint * relief
+                        let length = (gradientX * gradientX + gradientY * gradientY + 1).squareRoot()
+                        var light = max(0, (gradientX * lightX + gradientY * lightY - lightZ) / length)
+                        // Outline the near side of a depth edge, such as fingers against a wall.
+                        let jump = max(Float(0.04), center * 0.04)
+                        if meters[y * width + max(x - 1, 0)] - center > jump
+                            || meters[y * width + min(x + 1, width - 1)] - center > jump
+                            || meters[up * width + x] - center > jump || meters[down * width + x] - center > jump {
+                            light *= 0.25
                         }
+                        output[index] = min(1, max(0, (center - near) * inverseSpan))
+                        output[index + 1] = 1
+                        output[index + 2] = light
                     }
                 }
             }
         }
 
-        let sensor = CIImage(bitmapData: values, bytesPerRow: width * stride,
-                             size: CGSize(width: width, height: height), format: .Rf, colorSpace: nil)
+        let sensor = CIImage(bitmapData: values, bytesPerRow: width * sampleStride,
+                             size: CGSize(width: width, height: height), format: .RGBAf, colorSpace: nil)
         let bounds = video.extent
-        let scaleX = bounds.width / sensor.extent.width
-        let scaleY = bounds.height / sensor.extent.height
-        let aligned = sensor.samplingNearest().transformed(by: CGAffineTransform(a: scaleX, b: 0, c: 0, d: scaleY,
-            tx: bounds.minX, ty: bounds.minY))
-        guard let image = kernel?.apply(extent: bounds, arguments: [video, aligned, settings.display == .overlay ? 1.0 : 0.0]) else {
+        let aligned = sensor.clampedToExtent().transformed(by: CGAffineTransform(
+            a: bounds.width / CGFloat(width), b: 0, c: 0, d: bounds.height / CGFloat(height),
+            tx: bounds.minX, ty: bounds.minY)).cropped(to: bounds)
+        guard let image = kernel.apply(extent: bounds, arguments: [video, aligned, settings.display == .overlay ? 1.0 : 0.0]) else {
             return nil
         }
         let ordered = distances.sorted()
         let reading: LidarReading = ordered.count >= 3 ? .distance(ordered[ordered.count / 2]) : .noReturn
         return (image, reading)
+    }
+
+    private func colorSpan(_ depth: DepthFrame, settings: LidarSettings, at time: Double) -> (Float, Float) {
+        guard settings.range == 0 else { return (LidarSettings.nearestDepth, Float(settings.range)) }
+        let step = Self.histogramStep
+        var histogram = [Int](repeating: 0, count: Int(LidarSettings.farthestDepth / step) + 1)
+        var count = 0
+        depth.meters.withUnsafeBufferPointer { meters in
+            var index = 0
+            while index < meters.count {
+                let value = meters[index]
+                if value > 0 {
+                    histogram[min(Int(value / step), histogram.count - 1)] += 1
+                    count += 1
+                }
+                index += 3
+            }
+        }
+        guard count >= 20 else { return span ?? (LidarSettings.nearestDepth, LidarSettings.farthestDepth) }
+        let near = DepthMath.percentile(0.02, histogram: histogram, count: count, step: step)
+        let far = max(DepthMath.percentile(0.98, histogram: histogram, count: count, step: step), near + 0.15)
+        let elapsed = min(0.2, max(0, time - (lastTime ?? time)))
+        lastTime = time
+        // Ease the range so colors don't pump when something moves through the frame.
+        let blend: Float = span == nil ? 1 : Float(1 - exp(-elapsed / 0.35))
+        let previous = span ?? (near: near, far: far)
+        let eased = (near: previous.near + (near - previous.near) * blend, far: previous.far + (far - previous.far) * blend)
+        span = eased
+        return (eased.near, eased.far)
     }
 }
 
@@ -190,8 +287,6 @@ final class LidarBodyEffects {
         try? CIColorKernel(functionName: "lidarBodyEffect", fromMetalLibraryData: $0)
     }
     private static let histogramStep: Float = 0.02
-    // A depth jump bigger than this between neighbors is an edge, not a surface.
-    private static let edgeJump: Float = 0.15
     private var sweepSpan: (near: Float, far: Float)?
     private var sweepPhase: Float = 0
     private var lastSweepTime: Double?
@@ -231,9 +326,9 @@ final class LidarBodyEffects {
                             guard confidence >= 108, center > 0 else { continue }
                             let left = max(x - 2, 0)
                             let right = min(x + 2, width - 1)
-                            let slopeX = Self.slope(center, before: meters[y * width + left], beforeGap: x - left,
+                            let slopeX = DepthMath.slope(center, before: meters[y * width + left], beforeGap: x - left,
                                                     after: meters[y * width + right], afterGap: right - x)
-                            let slopeY = Self.slope(center, before: meters[above * width + x], beforeGap: y - above,
+                            let slopeY = DepthMath.slope(center, before: meters[above * width + x], beforeGap: y - above,
                                                     after: meters[below * width + x], afterGap: below - y)
                             // Depth and validity are interpolated together so missing returns stay clear.
                             output[index] = center / sensorLimit
@@ -257,8 +352,8 @@ final class LidarBodyEffects {
         let controls: CIVector
         if needsSpan {
             guard count >= 12 else { reset(); return video }
-            let near = Self.percentile(0.04, histogram: histogram, count: count)
-            let far = Self.percentile(0.96, histogram: histogram, count: count)
+            let near = DepthMath.percentile(0.04, histogram: histogram, count: count, step: Self.histogramStep)
+            let far = DepthMath.percentile(0.96, histogram: histogram, count: count, step: Self.histogramStep)
             let halfWidth = Float(0.013 + settings.sweepWidth * 0.068)
             let plane = sweepDepth(near: near, far: far, pad: halfWidth, speed: settings.sweepSpeed, at: time)
             controls = CIVector(x: 1, y: CGFloat(plane), z: CGFloat(halfWidth), w: CGFloat(settings.effectOpacity))
@@ -275,25 +370,6 @@ final class LidarBodyEffects {
         return kernel.apply(extent: extent, arguments: [video, aligned, person.image, controls, shape]) ?? video
     }
 
-    /// Meters of depth change per depth sample, ignoring neighbors across an edge.
-    private static func slope(_ center: Float, before: Float, beforeGap: Int, after: Float, afterGap: Int) -> Float {
-        let hasBefore = beforeGap > 0 && before > 0 && abs(before - center) < edgeJump
-        let hasAfter = afterGap > 0 && after > 0 && abs(after - center) < edgeJump
-        if hasBefore, hasAfter { return (after - before) / Float(beforeGap + afterGap) }
-        if hasBefore { return (center - before) / Float(beforeGap) }
-        if hasAfter { return (after - center) / Float(afterGap) }
-        return 0
-    }
-
-    private static func percentile(_ fraction: Double, histogram: [Int], count: Int) -> Float {
-        let rank = Int(Double(count - 1) * fraction)
-        var cumulative = 0
-        for (bin, samples) in histogram.enumerated() {
-            cumulative += samples
-            if cumulative > rank { return (Float(bin) + 0.5) * histogramStep }
-        }
-        return LidarSettings.farthestDepth
-    }
 
     private func sweepDepth(near: Float, far: Float, pad: Float, speed: Double, at time: Double) -> Float {
         let elapsed = min(0.15, max(0, time - (lastSweepTime ?? time)))

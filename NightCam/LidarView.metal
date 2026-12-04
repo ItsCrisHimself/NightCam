@@ -2,23 +2,30 @@
 
 using namespace metal;
 
+// depth: r = position between near and far (0...1), g = has depth, b = surface lighting, all scaled by g.
 [[stitchable]] float4 lidarDepthView(coreimage::sample_t video, coreimage::sample_t depth, float overlay) {
     const float3 rgb = video.rgb;
-    const float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
-    if (depth.r < 0.07f) {
-        const float3 quiet = float3(0.012f, 0.018f, 0.029f);
-        return float4(overlay > 0.5f ? quiet + float3(luma * 0.27f) : quiet, 1.0f);
-    }
+    const float luma = clamp(dot(rgb, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f, 1.0f);
+    const float3 quiet = float3(0.012f, 0.018f, 0.029f);
+    const float3 empty = overlay > 0.5f ? quiet + float3(luma * 0.27f) : quiet;
+    const float coverage = smoothstep(0.35f, 0.75f, depth.g);
+    if (coverage <= 0.0f) { return float4(empty, 1.0f); }
 
-    const float t = clamp((depth.r - 0.10f) / 0.90f, 0.0f, 1.0f);
+    const float valid = max(depth.g, 0.0001f);
+    const float t = clamp(depth.r / valid, 0.0f, 1.0f);
+    const float lit = clamp(depth.b / valid, 0.0f, 1.0f);
     const float3 nearColor = float3(1.0f, 0.62f, 0.18f);
     const float3 middleColor = float3(0.15f, 0.88f, 0.76f);
     const float3 farColor = float3(0.35f, 0.46f, 1.0f);
     const float3 color = t < 0.5f ? mix(nearColor, middleColor, t * 2.0f)
         : mix(middleColor, farColor, (t - 0.5f) * 2.0f);
     const float3 depthColor = color * color;
-    const float3 textured = depthColor * (0.48f + 0.43f * sqrt(clamp(luma, 0.0f, 1.0f))) + rgb * 0.24f;
-    return float4(overlay > 0.5f ? textured : depthColor, 1.0f);
+    // Shade the depth surface like a lit 3D scan, with a small highlight on surfaces facing the light.
+    const float highlight = pow(lit, 14.0f) * 0.35f;
+    const float3 scan = depthColor * (0.16f + 1.05f * lit) + float3(highlight);
+    const float3 blended = mix(rgb, depthColor * (0.45f + 0.7f * sqrt(luma)), 0.5f) * (0.3f + 0.95f * lit)
+        + float3(highlight * 0.6f);
+    return float4(mix(empty, overlay > 0.5f ? blended : scan, coverage), 1.0f);
 }
 
 // controls: x = sweep (1) or lines (0), y = sweep depth or line spacing in meters,

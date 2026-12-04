@@ -10,6 +10,11 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     private let queue = DispatchQueue(label: "com.nightcam.camera", qos: .userInitiated)
     private let exportQueue = DispatchQueue(label: "com.nightcam.export", qos: .userInitiated)
+    // Synchronized depth arrives here and hops to the capture queue, so session changes made on the
+    // capture queue (stop recording, switch camera) never wait on a depth callback stuck behind them.
+    private let depthQueue = DispatchQueue(label: "com.nightcam.depth", qos: .userInitiated)
+    private let depthGate = NSLock()
+    private var depthBusy = false
     private let session = AVCaptureSession()
     private let videoOutput = AVCaptureVideoDataOutput()
     private let photoOutput = AVCapturePhotoOutput()
@@ -39,6 +44,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var depthSynchronizer: AVCaptureDataOutputSynchronizer?
     private var lidar = LidarSettings()
     private let lidarBodyEffects = LidarBodyEffects()
+    private let lidarDepthView = LidarDepthView()
     private let depthSmoother = DepthSmoother()
     private var latestDepth: (frame: DepthFrame, time: Double)?
     private var lastDepthFrame = 0.0
@@ -130,6 +136,30 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             catch {
                 wantsFront.toggle()
                 recoverConfiguration(after: error)
+            }
+        }
+    }
+
+    /// Saves the current LiDAR view as a photo. Works while recording too.
+    func captureStill() {
+        queue.async { [self] in
+            guard mode == .lidar, activity == .ready || activity == .recording, let image = frames.current() else { return }
+            Diagnostics.step("saving a LiDAR photo")
+            let renderer = context
+            CaptureMedia.authorize { [weak self] allowed in
+                guard let self = self else { return }
+                guard allowed else {
+                    self.queue.async { self.report(CameraFailure.photoPermission) }
+                    return
+                }
+                self.exportQueue.async {
+                    CaptureMedia.saveImage(image, context: renderer) { error in
+                        self.queue.async {
+                            if let error = error { self.report(error) }
+                            else { self.emit(.notice("Photo saved", isError: false)) }
+                        }
+                    }
+                }
             }
         }
     }
@@ -297,6 +327,24 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
                                 didOutput synchronizedDataCollection: AVCaptureSynchronizedDataCollection) {
+        // Runs on depthQueue. Drop the frame if the previous one is still being drawn.
+        depthGate.lock()
+        let busy = depthBusy
+        depthBusy = true
+        depthGate.unlock()
+        guard !busy else { return }
+        queue.async { [self] in
+            defer {
+                depthGate.lock()
+                depthBusy = false
+                depthGate.unlock()
+            }
+            processDepth(synchronizedDataCollection, from: synchronizer)
+        }
+    }
+
+    private func processDepth(_ synchronizedDataCollection: AVCaptureSynchronizedDataCollection,
+                              from synchronizer: AVCaptureDataOutputSynchronizer) {
         guard mode == .lidar, synchronizer === depthSynchronizer, foreground, session.isRunning,
               !session.isInterrupted else { return }
         let now = ProcessInfo.processInfo.systemUptime
@@ -333,8 +381,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             return
         }
         let readsDistance = now >= nextDepthReading
-        guard let rendered = LidarRenderer.render(depth, video: cameraImage, settings: lidar,
-                                                   readsDistance: readsDistance) else { return }
+        guard let rendered = lidarDepthView.render(depth, video: cameraImage, settings: lidar,
+                                                   readsDistance: readsDistance, at: now) else { return }
         lastDepthFrame = now
         if readsDistance {
             nextDepthReading = now + 0.18
@@ -361,6 +409,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         nextDepthReading = 0
         depthReading = .waiting
         lidarBodyEffects.reset()
+        lidarDepthView.reset()
         depthSmoother.reset()
         latestDepth = nil
     }
@@ -428,6 +477,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
 
     private func configure() throws {
+        Diagnostics.step("opening the \(mode.rawValue) camera (\(wantsFront ? "front" : "back"))")
         activity = .configuring
         if session.isRunning { session.stopRunning() }
         input = nil
@@ -445,7 +495,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
         guard metalDevice != nil else { throw CameraFailure.cameraUnavailable }
         if mode == .lidar {
-            guard LidarRenderer.isAvailable else { throw CameraFailure.lidarProcessing }
+            guard LidarDepthView.isAvailable else { throw CameraFailure.lidarProcessing }
             // Front uses the TrueDepth (Face ID) camera: denser depth at arm's length. Back uses LiDAR.
             let trueDepth = wantsFront ? AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front) : nil
             if let trueDepth = trueDepth, (try? installCaptureDevices(trueDepth)) != nil {
@@ -460,6 +510,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             guard session.isRunning else { throw CameraFailure.lidarUnavailable }
             emit(.camera(CameraInfo(front: input?.device.position == .front)))
             activity = .ready
+            Diagnostics.step("using LiDAR mode (\(input?.device.position == .front ? "front" : "back") camera)")
             return
         }
 
@@ -489,6 +540,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         else { applyLens(backLens) }
         if mode == .longExposure, exposureSettings.farFocus { updateFarFocus() }
         activity = .ready
+        Diagnostics.step("using \(mode.rawValue) mode (\(wantsFront ? "front" : "back") camera)")
     }
 
     private func installCaptureDevices(_ device: AVCaptureDevice) throws {
@@ -538,7 +590,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             depthOutput.alwaysDiscardsLateDepthData = true
             orient(depthOutput.connection(with: .depthData), mirrored: false)
             let synchronizer = AVCaptureDataOutputSynchronizer(dataOutputs: [depthOutput, videoOutput])
-            synchronizer.setDelegate(self, queue: queue)
+            synchronizer.setDelegate(self, queue: depthQueue)
             depthSynchronizer = synchronizer
         } else {
             videoOutput.setSampleBufferDelegate(self, queue: queue)
@@ -643,6 +695,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
 
     private func requestVideoStart() {
+        Diagnostics.step("starting a \(mode.rawValue) recording")
         activity = .startingVideo
         let ticket = UUID()
         startTicket = ticket
@@ -712,7 +765,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         recording = nil
         audioSettings = nil
         activity = .saving
+        Diagnostics.step("stopping a \(mode.rawValue) recording")
         removeMicrophone()
+        Diagnostics.step("saving a \(mode.rawValue) recording")
         recorder.finish { [weak self] result in
             switch result {
             case let .success(url):
@@ -892,6 +947,13 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         resetTorsoTracking()
         if activity == .ready { activity = .unavailable }
         if foreground { emit(.notice("Camera interrupted", isError: true)) }
+        if name == AVCaptureSession.runtimeErrorNotification {
+            // A runtime error doesn't send an "interruption ended" notice, so try to restart on our own.
+            queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self = self, self.foreground, self.activity == .unavailable else { return }
+                self.checkCameraPermission()
+            }
+        }
     }
 
     private func resetTorsoTracking() {

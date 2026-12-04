@@ -14,6 +14,7 @@ final class CameraModel: ObservableObject {
     @Published private(set) var frameSize = CGSize(width: 3, height: 4)
     @Published private(set) var depthReading = LidarReading.waiting
     @Published private(set) var notice: Notice?
+    @Published var crashReport: String?
     @Published private(set) var torsoTracking = TorsoTrackingStatus.off
     @Published private(set) var followedWaist: CGPoint?
     @Published var look = CameraLook() {
@@ -30,6 +31,7 @@ final class CameraModel: ObservableObject {
     }
 
     init() {
+        crashReport = Diagnostics.start()
         engine.onEvent = { [weak self] event in
             guard let self = self else { return }
             switch event {
@@ -67,7 +69,7 @@ struct CameraView: View {
         case saturation, contrast, warmth, exposure, intensity
         case effectAmount, effectPalette, effectDetail, vascular, metalFinish, tanTone
         case waist, waistMode, followHips, targetWidth, targetHeight, bodyPosition, trackHeight
-        case lidarView, lidarRange, lidarSmooth, lineSpacing, lineThickness, sweepSpeed, sweepWidth, overlay
+        case lidarView, lidarRange, relief, lidarSmooth, lineSpacing, lineThickness, sweepSpeed, sweepWidth, overlay
         case stacking, duration, farFocus
 
         var isWaist: Bool {
@@ -97,6 +99,7 @@ struct CameraView: View {
             viewfinder.ignoresSafeArea()
             VStack(spacing: 6) {
                 header
+                if let report = camera.crashReport { crashBanner(report) }
                 if !viewOnly || camera.notice?.isError == true { viewfinderStatus }
                 if !viewOnly, showsDepthReadout { depthReadout }
                 if let alignmentHint = alignmentHint {
@@ -117,9 +120,11 @@ struct CameraView: View {
         .task(id: scenePhase) {
             switch scenePhase {
             case .active:
+                Diagnostics.setOnScreen(true)
                 camera.engine.setForeground(true)
                 camera.engine.start()
             case .background:
+                Diagnostics.setOnScreen(false)
                 camera.engine.setForeground(false)
             default:
                 break
@@ -159,6 +164,28 @@ struct CameraView: View {
         }
         .padding(.horizontal, 14)
         .padding(.top, 4)
+    }
+
+    private func crashBanner(_ report: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(accent)
+            Text(report)
+                .font(.caption.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button { camera.crashReport = nil } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss")
+        }
+        .padding(.leading, 12)
+        .padding(.vertical, 6)
+        .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 14)
     }
 
     private var viewfinder: some View {
@@ -421,7 +448,7 @@ struct CameraView: View {
         look += [AdjustControl.saturation, .contrast, .warmth, .exposure]
         switch camera.mode {
         case .lidar:
-            guard camera.lidar.display.isBodyEffect else { return [.lidarView, .lidarRange, .lidarSmooth] }
+            guard camera.lidar.display.isBodyEffect else { return [.lidarView, .lidarRange, .relief, .lidarSmooth] }
             var depth: [AdjustControl] = [.lidarView]
             depth += camera.lidar.display == .lines ? [.lineSpacing, .lineThickness] : [.sweepSpeed, .sweepWidth]
             depth.append(.overlay)
@@ -489,6 +516,7 @@ struct CameraView: View {
         case .trackHeight: return "Target height"
         case .lidarView: return "View"
         case .lidarRange: return "Color range"
+        case .relief: return "Relief"
         case .lidarSmooth: return "Smooth"
         case .lineSpacing: return "Line spacing"
         case .lineThickness: return "Line thickness"
@@ -584,9 +612,13 @@ struct CameraView: View {
             .pickerStyle(.segmented)
         case .lidarRange:
             Picker(controlTitle(control), selection: $camera.lidar.range) {
-                ForEach(LidarSettings.ranges, id: \.self) { range in Text("\(range) m").tag(range) }
+                ForEach(LidarSettings.ranges, id: \.self) { range in Text(range == 0 ? "Auto" : "\(range) m").tag(range) }
             }
             .pickerStyle(.segmented)
+        case .relief:
+            adjustSlider(control, value: $camera.lidar.relief, range: 0...1) {
+                camera.lidar.relief = lidarDefaults.relief
+            }
         case .lidarSmooth:
             Toggle("Smooth depth", isOn: $camera.lidar.smooth)
                 .font(.subheadline)
@@ -707,13 +739,13 @@ struct CameraView: View {
                            startPoint: .leading, endPoint: .trailing)
                 .frame(width: 92, height: 5)
                 .clipShape(Capsule())
-            Text("\(camera.lidar.range) m")
+            Text(camera.lidar.range == 0 ? "Far" : "\(camera.lidar.range) m")
         }
         .font(.caption.monospacedDigit())
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(.black.opacity(0.69), in: Capsule())
-        .accessibilityLabel("Depth colors, near to \(camera.lidar.range) meters")
+        .accessibilityLabel(camera.lidar.range == 0 ? "Depth colors, near to far" : "Depth colors, near to \(camera.lidar.range) meters")
     }
 
     private var modeControls: some View {
@@ -752,11 +784,25 @@ struct CameraView: View {
                 .accessibilityHint(showAdjustments ? "Closes camera adjustments" : "Opens camera adjustments")
                 .disabled(!canEditEffects)
                 Spacer()
+                if camera.mode == .lidar, camera.activity != .unavailable { lidarPhotoButton }
                 switchCameraButton
             }
             shutter
         }
         .padding(.horizontal, 8)
+    }
+
+    private var lidarPhotoButton: some View {
+        Button { camera.engine.captureStill() } label: {
+            Image(systemName: "camera.fill")
+                .font(.system(size: 17, weight: .medium))
+                .frame(width: 44, height: 44)
+                .background(.black.opacity(0.65), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Take LiDAR photo")
+        .disabled(!canEditEffects)
+        .opacity(canEditEffects ? 1 : 0.45)
     }
 
     private var switchCameraButton: some View {

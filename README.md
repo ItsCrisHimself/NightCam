@@ -6,7 +6,7 @@ The preview fills the screen by default. Tap **View Only** to hide the camera co
 
 ## LiDAR
 
-Switch to **LiDAR** for a live depth view on a supported iPhone. The switch-camera button picks the rear LiDAR scanner or the front TrueDepth (Face ID) camera. Rear LiDAR reaches farther but only measures a coarse grid of points. Front TrueDepth is much denser and works best about 0.5–1.2 m away, so use it for upper-body detail. In **Adjust**, choose **Depth** for a color-coded depth map or **Overlay** to blend it with camera detail. **Color range** changes the visualization scale. **Smooth depth** reduces flicker by letting the system interpolate readings. The crosshair shows an approximate center distance when the sensor has a return. Tap the red button to record the active view with sound and save the video to Photos.
+Switch to **LiDAR** for a live depth view on a supported iPhone. The switch-camera button picks the rear LiDAR scanner or the front TrueDepth (Face ID) camera. Rear LiDAR reaches farther but only measures a coarse grid of points. Front TrueDepth is much denser and works best about 0.5–1.2 m away, so use it for upper-body detail. In **Adjust**, choose **Depth** for a color-coded depth map or **Overlay** to blend it with camera detail. Both are lit like a 3D scan, so shape shows even when everything is about the same distance away, and near objects get a dark outline against what's behind them. **Relief** exaggerates that shading. **Color range** sets the color scale: **Auto** stretches the colors across whatever is in view, while 1, 3, or 5 m use a fixed scale. **Smooth depth** reduces flicker by letting the system interpolate readings. The crosshair shows an approximate center distance when the sensor has a return. Tap the red button to record the active view with sound and save the video to Photos. Tap the camera button beside it to save the current view as a photo, even while recording.
 
 The display covers up to about 5 m in favorable conditions. Missing or out-of-range depth stays dark in **Depth** and uncolored in **Overlay**. Move closer and sweep across large objects in sections. This mode records the depth visualization as a video.
 
@@ -33,6 +33,10 @@ In Photo or Video, tap **Adjust**, raise **Waist & Belly**, and drag the target 
 Turn on **Follow hips** in **Manual** to move the target with your hips while using your chosen width, height, strength, and profile. **Front / back** is symmetric. Choose **Belly left** or **Belly right** if you want the effect concentrated toward that side of the preview. Drag the moving cross if you want to shift the target up, down, or sideways. The effect briefly holds its position and fades if your hips go out of view.
 
 Choose **Auto** in the same menu to follow the torso outline with on-device Apple Vision. Frame your shoulders and hips for Auto. Both modes apply to the live preview and saved media. Set strength to **Off** to turn the effect off.
+
+## If NightCam closes unexpectedly
+
+On the next launch, a banner says what NightCam was doing when it closed and, when available, the system's reason. Tap × to dismiss it. This stays on the phone.
 
 ## Build from Windows
 
