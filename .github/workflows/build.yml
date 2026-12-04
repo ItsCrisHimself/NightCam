@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -27,11 +27,19 @@ jobs:
           fi
       - name: Build for iPhone
         run: |
+          set -o pipefail
           xcodebuild -version
           xcodebuild -project NightCam.xcodeproj -scheme NightCam \
             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/NightCamBuild" \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tee "$RUNNER_TEMP/build.log"
+      - name: Report compiler errors
+        if: failure()
+        run: |
+          # Annotations can be read through GitHub's public API without signing in.
+          grep -E "error:" "$RUNNER_TEMP/build.log" 2>/dev/null | sort -u | head -20 | while IFS= read -r line; do
+            echo "::error::${line//%/%25}"
+          done || true
       - name: Package unsigned IPA
         run: |
           app="$RUNNER_TEMP/NightCamBuild/Build/Products/Release-iphoneos/NightCam.app"
@@ -46,4 +54,16 @@ jobs:
           name: NightCam
           path: NightCam.ipa
           if-no-files-found: error
+      - name: Publish IPA release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$(sed -n "s/^ *MARKETING_VERSION: '\(.*\)'.*/\1/p" project.yml | head -1)
+          test -n "$version"
+          tag="v$version"
+          gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" NightCam.ipa --target "$GITHUB_SHA" \
+            --title "NightCam $version" --notes "Unsigned build of $GITHUB_SHA. Install with Sideloadly."
 

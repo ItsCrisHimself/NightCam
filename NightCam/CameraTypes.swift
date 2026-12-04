@@ -83,7 +83,7 @@ enum CameraFailure: LocalizedError {
         case .exposureUnavailable: return "Manual exposure is unavailable on this camera. Try the 1× rear camera."
         case .exposureNoFrames: return "The camera didn't deliver a long-exposure frame. Try again."
         case .exposureProcessing: return "NightCam couldn't process the exposure stack."
-        case .lidarUnavailable: return "This camera doesn't support rear LiDAR capture."
+        case .lidarUnavailable: return "This camera doesn't support depth capture."
         case .lidarProcessing: return "NightCam couldn't render the LiDAR view."
         case .lidarNoFrames: return "NightCam hasn't received a LiDAR frame yet."
         }

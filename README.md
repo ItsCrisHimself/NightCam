@@ -2,33 +2,33 @@
 
 Offline camera for iOS 16 or later. Capture filtered photos, record 1080p video with sound, or stack a long exposure and save it to Photos.
 
-The preview fills the screen by default. Tap **View Only** to hide the camera controls and **Controls** to bring them back. **Fit** shows the full camera frame, including the edges cropped by **Fill**. Tap **Adjust** for filters, reshaping, and long-exposure settings.
+The preview fills the screen by default. Tap **View Only** to hide the camera controls and **Controls** to bring them back. **Fit** shows the full camera frame, including the edges cropped by **Fill**. Tap **Adjust** for filters, reshaping, and long-exposure settings. Adjust shows one setting at a time: tap a name in the bottom row, then drag its slider. The arrow beside a slider resets it. While Adjust is open, the mode and lens buttons hide so more of the preview stays visible.
 
 ## LiDAR
 
-Switch to **LiDAR** for a live rear depth view on a supported iPhone. In **Adjust**, choose **Depth** for a color-coded depth map or **Overlay** to blend it with camera detail. **Color range** changes the visualization scale. **Smooth depth** reduces flicker by letting the system interpolate readings. The crosshair shows an approximate center distance when the sensor has a return. Tap the red button to record the active view with sound and save the video to Photos.
+Switch to **LiDAR** for a live depth view on a supported iPhone. The switch-camera button picks the rear LiDAR scanner or the front TrueDepth (Face ID) camera. Rear LiDAR reaches farther but only measures a coarse grid of points. Front TrueDepth is much denser and works best about 0.5–1.2 m away, so use it for upper-body detail. In **Adjust**, choose **Depth** for a color-coded depth map or **Overlay** to blend it with camera detail. **Color range** changes the visualization scale. **Smooth depth** reduces flicker by letting the system interpolate readings. The crosshair shows an approximate center distance when the sensor has a return. Tap the red button to record the active view with sound and save the video to Photos.
 
 The display covers up to about 5 m in favorable conditions. Missing or out-of-range depth stays dark in **Depth** and uncolored in **Overlay**. Move closer and sweep across large objects in sections. This mode records the depth visualization as a video.
 
-In **LiDAR → Adjust**, choose **Lines** for repeating depth contours or **Sweep** for a moving band that follows the detected range of your body. Both show your regular camera image and use depth returns where the app sees a person. Set line spacing and thickness, or sweep speed and width, and choose an overlay strength. Pick **Stage Tan** in the filter menu to use it under either effect. These views record to Photos with audio.
+In **LiDAR → Adjust**, choose **Lines** for repeating depth contours or **Sweep** for a moving band that follows the detected range of your body. Both show your regular camera image and use depth returns where the app sees a person. Depth is steadied between frames, and contour lines keep a constant on-screen thickness. Set line spacing and thickness, or sweep speed and width, and choose an overlay strength. Pick **Stage Tan** in the filter menu to use it under either effect. These views record to Photos with audio.
 
 ## Filters
 
-Open **Adjust** and choose **Anime**, **Anime Negative**, **Neon Ink**, **Soft Portrait**, or a classic preset. Tap **Tune** to set the filter strength, saturation, contrast, warmth, and exposure. Tuning also works with **Original**. The live preview shows the look applied to saved photos and video.
+Open **Adjust** and choose **Anime**, **Anime Negative**, **Neon Ink**, **Soft Portrait**, or a classic preset. Use **Filter strength**, **Saturation**, **Contrast**, **Warmth**, and **Exposure** in the same row. Tuning also works with **Original**. The live preview shows the look applied to saved photos and video.
 
-The **Studio** presets add cinematic color and glow (**Night City**), fluorescent color (**Blacklight**), false-color foliage (**Infrared Film**), printed dots and grain (**Risograph**), RGB split and scan lines (**Hologram**), and tinted bloom (**Dreamglass**). Open **Tune → Effect** for the chosen preset’s controls. Each Studio preset keeps its own settings while NightCam is open.
+The **Studio** presets add cinematic color and glow (**Night City**), fluorescent color (**Blacklight**), false-color foliage (**Infrared Film**), printed dots and grain (**Risograph**), RGB split and scan lines (**Hologram**), and tinted bloom (**Dreamglass**). The chosen preset’s own controls appear first in the row. Each Studio preset keeps its own settings while NightCam is open.
 
 **Blackout Studio** darkens the room around you. Set **Room visibility** to zero for a black background. **Liquid Chrome** gives you a metallic finish in silver, gold, or blue steel. Both follow people in the frame using on-device Vision. **Paparazzi Flash** adds the look of direct flash and adjustable grain.
 
-**Stage Tan** is for posing. In **Tune → Effect**, set **Tan depth**, choose **Golden**, **Bronze**, or **Deep**, and adjust **Definition** and **Sheen** separately. It targets visible skin and enhances the highlights and shadows already in the shot. Try light from the side or above to bring out more definition.
+**Stage Tan** is for posing. Set **Tan depth**, choose **Golden**, **Bronze**, or **Deep**, and adjust **Definition** and **Sheen** separately. It targets visible skin and enhances the highlights and shadows already in the shot. Try light from the side or above to bring out more definition.
 
 Use **Vascular Detail** under Stage Tan to bring out fine lines already visible on skin. Adjust it separately from **Definition**, which works on broader contours. **Marble Statue** uses the actual pose and shading for a stone finish. Adjust **Stone tone** from ivory to dark marble and set **Relief** and **Veining**.
 
-**Body Oil** adds glossy highlights to visible skin. In **Tune → Effect**, set **Gloss** for strength, **Shine spread** for tight or broad highlights, and **Highlight warmth** for a cooler or warmer reflection.
+**Body Oil** adds glossy highlights to visible skin. Set **Gloss** for strength, **Shine spread** for tight or broad highlights, and **Highlight warmth** for a cooler or warmer reflection.
 
 ## Waist & Belly
 
-In Photo or Video, tap **Adjust**, raise **Waist & Belly**, and drag the target onto your waist. **Manual** holds the area in place by default. In **Front / back**, align the sides of your waist with both yellow marks. In **Belly left** or **Belly right**, center your waist on the cross and line up your belly edge with the yellow mark. Use the sliders icon to adjust **Width** and **Height**. Anything inside the manual area can move, including a hand or the background. The guide appears in the viewfinder.
+In Photo or Video, tap **Adjust**, raise **Waist & Belly**, and drag the target onto your waist. **Manual** holds the area in place by default. In **Front / back**, align the sides of your waist with both yellow marks. In **Belly left** or **Belly right**, center your waist on the cross and line up your belly edge with the yellow mark. Use **Target width** and **Target height** to resize it. Anything inside the manual area can move, including a hand or the background. The guide appears in the viewfinder.
 
 Turn on **Follow hips** in **Manual** to move the target with your hips while using your chosen width, height, strength, and profile. **Front / back** is symmetric. Choose **Belly left** or **Belly right** if you want the effect concentrated toward that side of the preview. Drag the moving cross if you want to shift the target up, down, or sideways. The effect briefly holds its position and fades if your hips go out of view.
 
@@ -44,7 +44,7 @@ Choose **Auto** in the same menu to follow the torso outline with on-device Appl
    git push -u origin main
    ```
 
-3. Open **Actions → Build NightCam** in your GitHub repo. When the run turns green, download the **NightCam** artifact and extract `NightCam.ipa`. To build again, push a change or choose **Run workflow**.
+3. Open **Actions → Build NightCam** in your GitHub repo. When the run turns green, download the **NightCam** artifact and extract `NightCam.ipa`. Builds from `main` also publish `NightCam.ipa` under **Releases** as `v<version>`, which can be downloaded without signing in. To build again, push a change or choose **Run workflow**.
 
 ## Install on your iPhone
 

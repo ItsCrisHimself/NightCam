@@ -39,6 +39,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var depthSynchronizer: AVCaptureDataOutputSynchronizer?
     private var lidar = LidarSettings()
     private let lidarBodyEffects = LidarBodyEffects()
+    private let depthSmoother = DepthSmoother()
+    private var latestDepth: (frame: DepthFrame, time: Double)?
     private var lastDepthFrame = 0.0
     private var nextDepthReading = 0.0
     private var depthReading = LidarReading.waiting {
@@ -122,7 +124,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     func flip() {
         queue.async { [self] in
-            guard activity == .ready, mode != .lidar else { return }
+            guard activity == .ready else { return }
             wantsFront.toggle()
             do { try configure() }
             catch {
@@ -203,7 +205,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             if mode == .longExposure, exposureSettings.farFocus, device.isLockingFocusWithCustomLensPositionSupported {
                 return
             }
-            let front = mode != .lidar && wantsFront
+            let front = input?.device.position == .front
             let sensorPoint = CGPoint(x: point.y, y: front ? point.x : 1 - point.x)
             do {
                 try device.lockForConfiguration()
@@ -310,14 +312,20 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         let cameraImage = portrait.transformed(by: CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
         let timestamp = CMSampleBufferGetPresentationTimeStamp(video.sampleBuffer)
         let synchronizedDepth = synchronizedDataCollection.synchronizedData(for: depthOutput) as? AVCaptureSynchronizedDepthData
-        let depth: AVDepthData? = synchronizedDepth.flatMap { $0.depthDataWasDropped ? nil : $0.depthData }
+        if let fresh = synchronizedDepth.flatMap({ $0.depthDataWasDropped ? nil : $0.depthData }),
+           let frame = depthSmoother.update(fresh) {
+            latestDepth = (frame, now)
+        }
+        // Reuse the last depth briefly when the sensor skips a frame so the overlay doesn't blink.
+        let depth = latestDepth.flatMap { now - $0.time < 0.25 ? $0.frame : nil }
+        let front = input?.device.position == .front
         if lidar.display.isBodyEffect {
             let matte = personMatte(for: look, image: cameraImage, pixels: portrait === source ? pixels : nil,
                                     required: depth != nil && lidar.effectOpacity > 0)
             let base = look.apply(to: cameraImage, personMatte: matte, grainPhase: grainPhase(at: timestamp))
             let rendered = depth.map { lidarBodyEffects.render($0, video: base, person: matte, settings: lidar, at: now) } ?? base
             updateFrameSize(cameraImage.extent.size)
-            publishFrame(rendered, timestamp: timestamp)
+            publishFrame(front ? mirrored(rendered) : rendered, timestamp: timestamp)
             return
         }
         guard let depth = depth else {
@@ -333,7 +341,13 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             depthReading = rendered.reading
         }
         updateFrameSize(cameraImage.extent.size)
-        publishFrame(rendered.image, timestamp: timestamp)
+        publishFrame(front ? mirrored(rendered.image) : rendered.image, timestamp: timestamp)
+    }
+
+    // The front depth camera is captured unmirrored so depth and color stay aligned, then flipped for a selfie view.
+    private func mirrored(_ image: CIImage) -> CIImage {
+        let extent = image.extent
+        return image.transformed(by: CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: extent.minX + extent.maxX, ty: 0))
     }
 
     private func updateFrameSize(_ size: CGSize) {
@@ -347,6 +361,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         nextDepthReading = 0
         depthReading = .waiting
         lidarBodyEffects.reset()
+        depthSmoother.reset()
+        latestDepth = nil
     }
 
     private func personMatte(for look: CameraLook, image: CIImage, pixels: CVPixelBuffer? = nil,
@@ -429,14 +445,20 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
         guard metalDevice != nil else { throw CameraFailure.cameraUnavailable }
         if mode == .lidar {
-            guard let device = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back) else {
-                throw CameraFailure.lidarUnavailable
-            }
             guard LidarRenderer.isAvailable else { throw CameraFailure.lidarProcessing }
-            try installCaptureDevices(device)
+            // Front uses the TrueDepth (Face ID) camera: denser depth at arm's length. Back uses LiDAR.
+            let trueDepth = wantsFront ? AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front) : nil
+            if let trueDepth = trueDepth, (try? installCaptureDevices(trueDepth)) != nil {
+                // Front depth camera is ready.
+            } else {
+                guard let device = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back) else {
+                    throw CameraFailure.lidarUnavailable
+                }
+                try installCaptureDevices(device)
+            }
             session.startRunning()
             guard session.isRunning else { throw CameraFailure.lidarUnavailable }
-            emit(.camera(CameraInfo()))
+            emit(.camera(CameraInfo(front: input?.device.position == .front)))
             activity = .ready
             return
         }

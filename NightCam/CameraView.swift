@@ -63,9 +63,19 @@ final class CameraModel: ObservableObject {
 }
 
 struct CameraView: View {
-    private enum LookSection: String {
-        case color = "Color"
-        case effect = "Effect"
+    private enum AdjustControl: Hashable {
+        case saturation, contrast, warmth, exposure, intensity
+        case effectAmount, effectPalette, effectDetail, vascular, metalFinish, tanTone
+        case waist, waistMode, followHips, targetWidth, targetHeight, bodyPosition, trackHeight
+        case lidarView, lidarRange, lidarSmooth, lineSpacing, lineThickness, sweepSpeed, sweepWidth, overlay
+        case stacking, duration, farFocus
+
+        var isWaist: Bool {
+            switch self {
+            case .waist, .waistMode, .followHips, .targetWidth, .targetHeight, .bodyPosition, .trackHeight: return true
+            default: return false
+            }
+        }
     }
 
     @Environment(\.scenePhase) private var scenePhase
@@ -76,9 +86,7 @@ struct CameraView: View {
     @State private var framing = ViewfinderFraming.fill
     @State private var viewOnly = false
     @State private var showAdjustments = false
-    @State private var showLookOptions = false
-    @State private var lookSection = LookSection.color
-    @State private var showReshapeOptions = false
+    @State private var selectedControl: AdjustControl?
     @State private var manualDragCenter: CGPoint?
 
     private let panel = Color(red: 0.098, green: 0.111, blue: 0.129)
@@ -196,7 +204,7 @@ struct CameraView: View {
 
     private var showsManualGuide: Bool {
         !viewOnly && canEditEffects && camera.mode.supportsReshape && camera.reshape.mode == .manual
-            && (camera.reshape.strength > 0 || showAdjustments && showReshapeOptions)
+            && (camera.reshape.strength > 0 || showAdjustments && activeControl?.isWaist == true)
             && (!camera.reshape.isFollowingHips || camera.followedWaist != nil)
     }
 
@@ -358,10 +366,13 @@ struct CameraView: View {
 
     private var controls: some View {
         VStack(spacing: 5) {
-            if showAdjustments { adjustmentPanel }
-            if showsDepthReadout { depthLegend }
-            if camera.mode != .lidar, !camera.info.front, !camera.info.lenses.isEmpty { lensControls }
-            modeControls
+            if showAdjustments {
+                adjustmentPanel
+            } else {
+                if showsDepthReadout { depthLegend }
+                if camera.mode != .lidar, !camera.info.front, !camera.info.lenses.isEmpty { lensControls }
+                modeControls
+            }
             shutterRow
         }
         .padding(.horizontal, 14)
@@ -375,19 +386,292 @@ struct CameraView: View {
         }
     }
 
+    // Shows one setting at a time so the preview stays visible while adjusting.
     private var adjustmentPanel: some View {
-        VStack(spacing: 7) {
-            if camera.mode == .lidar {
-                lidarControls
-            } else {
-                effectsControls
-                if showLookOptions { lookOptions }
-                if camera.mode.supportsReshape, showReshapeOptions { reshapeOptions }
-                if camera.mode == .longExposure { exposureControls }
+        VStack(spacing: 6) {
+            if let control = activeControl {
+                controlDetail(control)
+                    .tint(accent)
+                    .padding(.horizontal, 4)
+                    .frame(minHeight: 44)
             }
+            chipBar
         }
-        .padding(9)
-        .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 16))
+        .padding(8)
+        .background(.black.opacity(0.58), in: RoundedRectangle(cornerRadius: 16))
+        .disabled(!canEditEffects)
+    }
+
+    private var showsFilterMenu: Bool {
+        camera.mode != .lidar || camera.lidar.display.isBodyEffect
+    }
+
+    private var effectControls: [AdjustControl] {
+        guard let style = camera.look.filter.studioStyle else { return [] }
+        switch style {
+        case .liquidChrome: return [.effectAmount, .effectDetail, .metalFinish]
+        case .stageTan: return [.effectAmount, .effectDetail, .effectPalette, .vascular, .tanTone]
+        default: return [.effectAmount, .effectPalette, .effectDetail]
+        }
+    }
+
+    private var adjustControls: [AdjustControl] {
+        var look = effectControls
+        if camera.look.filter != .original { look.append(.intensity) }
+        look += [AdjustControl.saturation, .contrast, .warmth, .exposure]
+        switch camera.mode {
+        case .lidar:
+            guard camera.lidar.display.isBodyEffect else { return [.lidarView, .lidarRange, .lidarSmooth] }
+            var depth: [AdjustControl] = [.lidarView]
+            depth += camera.lidar.display == .lines ? [.lineSpacing, .lineThickness] : [.sweepSpeed, .sweepWidth]
+            depth.append(.overlay)
+            return depth + look
+        case .longExposure:
+            let exposure: [AdjustControl] = [.stacking, .duration, .farFocus]
+            return exposure + look
+        case .photo, .video:
+            let waist: [AdjustControl] = camera.reshape.mode == .manual
+                ? [.waist, .waistMode, .followHips, .targetWidth, .targetHeight, .bodyPosition]
+                : [.waist, .waistMode, .trackHeight, .bodyPosition]
+            return look + waist
+        }
+    }
+
+    private var activeControl: AdjustControl? {
+        let available = adjustControls
+        if let selected = selectedControl, available.contains(selected) { return selected }
+        return available.first
+    }
+
+    private var chipBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                if showsFilterMenu { filterPicker }
+                ForEach(adjustControls, id: \.self) { control in
+                    let selected = activeControl == control
+                    Button { selectedControl = control } label: {
+                        Text(controlTitle(control))
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .foregroundStyle(selected ? Color.black : .white)
+                            .padding(.horizontal, 11)
+                            .frame(minHeight: 36)
+                            .background(selected ? accent : panel, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+    }
+
+    private func controlTitle(_ control: AdjustControl) -> String {
+        let labels = camera.look.filter.studioStyle?.controls
+        switch control {
+        case .saturation: return "Saturation"
+        case .contrast: return "Contrast"
+        case .warmth: return "Warmth"
+        case .exposure: return "Exposure"
+        case .intensity: return "Filter strength"
+        case .effectAmount: return labels?.amount ?? "Amount"
+        case .effectPalette: return labels?.palette ?? "Palette"
+        case .effectDetail: return labels?.detail ?? "Detail"
+        case .vascular: return "Vascular Detail"
+        case .metalFinish: return labels?.palette ?? "Metal"
+        case .tanTone: return "Tan tone"
+        case .waist: return "Waist & Belly"
+        case .waistMode: return "Waist mode"
+        case .followHips: return "Follow hips"
+        case .targetWidth: return "Target width"
+        case .targetHeight: return "Target height"
+        case .bodyPosition: return "Body position"
+        case .trackHeight: return "Target height"
+        case .lidarView: return "View"
+        case .lidarRange: return "Color range"
+        case .lidarSmooth: return "Smooth"
+        case .lineSpacing: return "Line spacing"
+        case .lineThickness: return "Line thickness"
+        case .sweepSpeed: return "Sweep speed"
+        case .sweepWidth: return "Band width"
+        case .overlay: return "Overlay strength"
+        case .stacking: return "Stacking"
+        case .duration: return "Duration"
+        case .farFocus: return "Focus"
+        }
+    }
+
+    @ViewBuilder private func controlDetail(_ control: AdjustControl) -> some View {
+        let defaults = camera.look.filter.studioStyle?.defaultTuning ?? StudioTuning()
+        let lidarDefaults = LidarSettings()
+        let manual = camera.reshape.mode == .manual
+        let exposureLocked = camera.activity != .ready
+        switch control {
+        case .saturation:
+            adjustSlider(control, value: $camera.look.tuning.saturation) { camera.look.tuning.saturation = 0 }
+        case .contrast:
+            adjustSlider(control, value: $camera.look.tuning.contrast) { camera.look.tuning.contrast = 0 }
+        case .warmth:
+            adjustSlider(control, value: $camera.look.tuning.warmth) { camera.look.tuning.warmth = 0 }
+        case .exposure:
+            adjustSlider(control, value: $camera.look.tuning.exposure, range: -1.5...1.5, step: 0.1, stops: true) {
+                camera.look.tuning.exposure = 0
+            }
+        case .intensity:
+            adjustSlider(control, value: $camera.look.tuning.intensity, range: 0...1) { camera.look.tuning.intensity = 1 }
+        case .effectAmount:
+            adjustSlider(control, value: $camera.look.effectTuning.amount, range: 0...1) {
+                camera.look.effectTuning.amount = defaults.amount
+            }
+        case .effectPalette:
+            adjustSlider(control, value: $camera.look.effectTuning.palette, range: 0...1) {
+                camera.look.effectTuning.palette = defaults.palette
+            }
+        case .effectDetail:
+            adjustSlider(control, value: $camera.look.effectTuning.detail, range: 0...1) {
+                camera.look.effectTuning.detail = defaults.detail
+            }
+        case .vascular:
+            adjustSlider(control, value: $camera.look.effectTuning.vascularDetail, range: 0...1) {
+                camera.look.effectTuning.vascularDetail = defaults.vascularDetail
+            }
+        case .metalFinish:
+            Picker(controlTitle(control), selection: $camera.look.effectTuning.metalFinish) {
+                ForEach(MetalFinish.allCases, id: \.self) { finish in Text(finish.rawValue).tag(finish) }
+            }
+            .pickerStyle(.segmented)
+        case .tanTone:
+            Picker(controlTitle(control), selection: $camera.look.effectTuning.tanTone) {
+                ForEach(TanTone.allCases, id: \.self) { tone in Text(tone.rawValue).tag(tone) }
+            }
+            .pickerStyle(.segmented)
+        case .waist:
+            VStack(alignment: .leading, spacing: 0) {
+                if camera.reshape.strength > 0 {
+                    Text(torsoStatusLabel)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                adjustSlider(control, value: $camera.reshape.strength, range: 0...1, zeroLabel: "Off") {
+                    camera.reshape.strength = 0
+                }
+            }
+        case .waistMode:
+            Picker(controlTitle(control), selection: $camera.reshape.mode) {
+                ForEach(TorsoReshapeMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
+            }
+            .pickerStyle(.segmented)
+        case .followHips:
+            Toggle("Follow hips", isOn: $camera.reshape.manual.followHips)
+                .font(.subheadline)
+                .accessibilityHint("Moves the manual target with your hips")
+        case .targetWidth:
+            adjustSlider(control, value: $camera.reshape.manual.width, range: ManualTorsoTarget.widthRange, step: 0.01) {
+                resetManualTarget()
+            }
+        case .targetHeight:
+            adjustSlider(control, value: $camera.reshape.manual.height, range: ManualTorsoTarget.heightRange, step: 0.01) {
+                resetManualTarget()
+            }
+        case .bodyPosition:
+            profilePicker(selection: manual ? $camera.reshape.manual.profile : $camera.reshape.profile, manual: manual)
+        case .trackHeight:
+            adjustSlider(control, value: $camera.reshape.height, range: -1...1, step: 0.1) { camera.reshape.height = 0 }
+        case .lidarView:
+            Picker(controlTitle(control), selection: $camera.lidar.display) {
+                ForEach(LidarDisplay.allCases) { display in Text(display.rawValue).tag(display) }
+            }
+            .pickerStyle(.segmented)
+        case .lidarRange:
+            Picker(controlTitle(control), selection: $camera.lidar.range) {
+                ForEach(LidarSettings.ranges, id: \.self) { range in Text("\(range) m").tag(range) }
+            }
+            .pickerStyle(.segmented)
+        case .lidarSmooth:
+            Toggle("Smooth depth", isOn: $camera.lidar.smooth)
+                .font(.subheadline)
+                .disabled(camera.activity != .ready)
+        case .lineSpacing:
+            adjustSlider(control, value: $camera.lidar.lineSpacing, range: 0...1) {
+                camera.lidar.lineSpacing = lidarDefaults.lineSpacing
+            }
+        case .lineThickness:
+            adjustSlider(control, value: $camera.lidar.lineThickness, range: 0...1) {
+                camera.lidar.lineThickness = lidarDefaults.lineThickness
+            }
+        case .sweepSpeed:
+            adjustSlider(control, value: $camera.lidar.sweepSpeed, range: 0...1) {
+                camera.lidar.sweepSpeed = lidarDefaults.sweepSpeed
+            }
+        case .sweepWidth:
+            adjustSlider(control, value: $camera.lidar.sweepWidth, range: 0...1) {
+                camera.lidar.sweepWidth = lidarDefaults.sweepWidth
+            }
+        case .overlay:
+            adjustSlider(control, value: $camera.lidar.effectOpacity, range: 0...1) {
+                camera.lidar.effectOpacity = lidarDefaults.effectOpacity
+            }
+        case .stacking:
+            Picker(controlTitle(control), selection: $camera.exposure.style) {
+                ForEach(ExposureStyle.allCases) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .disabled(exposureLocked)
+        case .duration:
+            Picker(controlTitle(control), selection: $camera.exposure.seconds) {
+                ForEach(LongExposureSettings.durations, id: \.self) { seconds in Text("\(seconds) s").tag(seconds) }
+            }
+            .pickerStyle(.segmented)
+            .disabled(exposureLocked)
+        case .farFocus:
+            Toggle(isOn: $camera.exposure.farFocus) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Lock focus at infinity").font(.subheadline)
+                    Text("Use a tripod").font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            .disabled(exposureLocked || !camera.info.supportsFarFocus)
+        }
+    }
+
+    private func adjustSlider(_ control: AdjustControl, value: Binding<Double>, range: ClosedRange<Double> = -1...1,
+                              step: Double = 0.05, stops: Bool = false, zeroLabel: String? = nil,
+                              reset: @escaping () -> Void) -> some View {
+        let title = controlTitle(control)
+        let amount = value.wrappedValue
+        let reading: String
+        if let zeroLabel = zeroLabel, amount == 0 {
+            reading = zeroLabel
+        } else if stops {
+            reading = "\(amount.formatted(.number.precision(.fractionLength(1)))) EV"
+        } else {
+            reading = "\(Int((amount * 100).rounded()))%"
+        }
+        return HStack(spacing: 8) {
+            Slider(value: value, in: range, step: step) { Text(title) }
+                .accessibilityValue(reading)
+            Text(reading)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 46, alignment: .trailing)
+                .accessibilityHidden(true)
+            Button(action: reset) {
+                Image(systemName: "arrow.counterclockwise")
+                    .font(.caption.weight(.semibold))
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Reset \(title)")
+        }
+    }
+
+    private func resetManualTarget() {
+        let defaults = ManualTorsoTarget()
+        camera.reshape.manual.center = defaults.center
+        camera.reshape.manual.width = defaults.width
+        camera.reshape.manual.height = defaults.height
+        camera.reshape.manual.followOffset = defaults.followOffset
     }
 
     private var depthReadout: some View {
@@ -407,7 +691,7 @@ struct CameraView: View {
 
     private var depthReadoutText: String {
         switch camera.depthReading {
-        case .waiting: return "Waiting for LiDAR"
+        case .waiting: return "Waiting for depth"
         case .noReturn: return "No depth at center"
         case let .distance(meters):
             return "≈ \(meters.formatted(.number.precision(.fractionLength(1)))) m"
@@ -430,54 +714,6 @@ struct CameraView: View {
         .padding(.vertical, 6)
         .background(.black.opacity(0.69), in: Capsule())
         .accessibilityLabel("Depth colors, near to \(camera.lidar.range) meters")
-    }
-
-    private var lidarControls: some View {
-        VStack(spacing: 6) {
-            Picker("LiDAR view", selection: $camera.lidar.display) {
-                ForEach(LidarDisplay.allCases) { display in Text(display.rawValue).tag(display) }
-            }
-            .pickerStyle(.segmented)
-            if camera.lidar.display.isBodyEffect {
-                HStack(spacing: 8) {
-                    filterPicker
-                    tuneButton
-                }
-                .buttonStyle(.plain)
-                if showLookOptions { lookOptions }
-                else { lidarBodyControls }
-            } else {
-                HStack(spacing: 10) {
-                    Text("Color range").font(.subheadline.weight(.medium))
-                    Picker("Depth color range", selection: $camera.lidar.range) {
-                        ForEach(LidarSettings.ranges, id: \.self) { range in Text("\(range) m").tag(range) }
-                    }
-                    .pickerStyle(.segmented)
-                }
-                Toggle("Smooth depth", isOn: $camera.lidar.smooth)
-                    .font(.subheadline.weight(.medium))
-                    .tint(accent)
-                    .disabled(camera.activity != .ready)
-            }
-        }
-        .disabled(!canEditEffects)
-    }
-
-    private var lidarBodyControls: some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 12) {
-                if camera.lidar.display == .lines {
-                    lookSlider("Line spacing", value: $camera.lidar.lineSpacing, range: 0...1)
-                    lookSlider("Line thickness", value: $camera.lidar.lineThickness, range: 0...1)
-                } else {
-                    lookSlider("Sweep speed", value: $camera.lidar.sweepSpeed, range: 0...1)
-                    lookSlider("Band width", value: $camera.lidar.sweepWidth, range: 0...1)
-                }
-            }
-            lookSlider("Overlay strength", value: $camera.lidar.effectOpacity, range: 0...1)
-        }
-        .tint(accent)
-        .padding(.horizontal, 7)
     }
 
     private var modeControls: some View {
@@ -516,7 +752,7 @@ struct CameraView: View {
                 .accessibilityHint(showAdjustments ? "Closes camera adjustments" : "Opens camera adjustments")
                 .disabled(!canEditEffects)
                 Spacer()
-                if camera.mode != .lidar || camera.activity == .unavailable { switchCameraButton }
+                switchCameraButton
             }
             shutter
         }
@@ -540,70 +776,11 @@ struct CameraView: View {
         .opacity(camera.activity.canConfigure ? 1 : 0.45)
     }
 
-    private var exposureControls: some View {
-        VStack(spacing: 3) {
-            HStack(spacing: 8) {
-                Picker("Stacking mode", selection: $camera.exposure.style) {
-                    ForEach(ExposureStyle.allCases) { Text($0.label).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                Menu {
-                    Picker("Exposure duration", selection: $camera.exposure.seconds) {
-                        ForEach(LongExposureSettings.durations, id: \.self) { seconds in
-                            Text("\(seconds) seconds").tag(seconds)
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Text("\(camera.exposure.seconds) s").monospacedDigit()
-                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
-                    }
-                    .font(.subheadline.weight(.medium))
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 44)
-                    .background(panel, in: RoundedRectangle(cornerRadius: 9))
-                }
-                .accessibilityLabel("Exposure duration")
-                .accessibilityValue("\(camera.exposure.seconds) seconds")
-                Button { camera.exposure.farFocus.toggle() } label: {
-                    Label("Focus", systemImage: "infinity")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(camera.exposure.farFocus ? Color.black : .white)
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 44)
-                        .background(camera.exposure.farFocus ? accent : panel,
-                                    in: RoundedRectangle(cornerRadius: 9))
-                }
-                .accessibilityLabel("Lock focus at farthest distance")
-                .accessibilityValue(camera.exposure.farFocus ? "On" : "Off")
-                .disabled(!camera.info.supportsFarFocus)
-                .opacity(camera.info.supportsFarFocus ? 1 : 0.45)
-            }
-            .buttonStyle(.plain)
-            .disabled(camera.activity != .ready)
-            Text("Use a tripod")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-
     private var canEditEffects: Bool { camera.activity == .ready || camera.activity == .recording }
 
-    private var effectsControls: some View {
-        HStack(spacing: 8) {
-            VStack(spacing: 4) {
-                filterPicker
-                tuneButton
-            }
-            .frame(maxWidth: camera.mode.supportsReshape ? 158 : .infinity)
-            if camera.mode.supportsReshape { reshapeControls }
-        }
-        .buttonStyle(.plain)
-        .disabled(!canEditEffects)
-    }
-
     private var filterPicker: some View {
-        Menu {
+        let styled = !camera.look.isNeutral
+        return Menu {
             Picker("Filter", selection: filterSelection) {
                 Text(CameraFilter.original.rawValue).tag(CameraFilter.original)
                 Section("Studio") {
@@ -617,246 +794,27 @@ struct CameraView: View {
                 }
             }
         } label: {
-            effectLabel(camera.look.filter.rawValue, selected: !camera.look.isNeutral)
+            HStack(spacing: 5) {
+                Image(systemName: "camera.filters")
+                Text(camera.look.filter.rawValue).lineLimit(1)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(styled ? accent : Color.white)
+            .padding(.horizontal, 11)
+            .frame(minHeight: 36)
+            .background(panel, in: Capsule())
+            .overlay(Capsule().strokeBorder(accent.opacity(styled ? 0.7 : 0), lineWidth: 1))
         }
         .accessibilityLabel("Filter")
         .accessibilityValue(camera.look.filter.rawValue)
     }
 
-    private var tuneButton: some View {
-        Button {
-            showLookOptions.toggle()
-            if showLookOptions { showReshapeOptions = false }
-        } label: {
-            Label("Tune", systemImage: "dial.medium")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(showLookOptions ? accent : .white)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .background(panel, in: RoundedRectangle(cornerRadius: 10))
-        }
-        .accessibilityHint(showLookOptions ? "Hides filter sliders" : "Shows filter sliders")
-    }
-
     private var filterSelection: Binding<CameraFilter> {
         Binding(get: { camera.look.filter }, set: { filter in
             camera.look.filter = filter
-            lookSection = filter.studioStyle == nil ? .color : .effect
+            selectedControl = effectControls.first ?? (filter == .original ? AdjustControl.saturation : AdjustControl.intensity)
         })
-    }
-
-    private var lookOptions: some View {
-        VStack(spacing: 7) {
-            if let style = camera.look.filter.studioStyle {
-                Picker("Filter adjustments", selection: $lookSection) {
-                    Text(LookSection.effect.rawValue).tag(LookSection.effect)
-                    Text(LookSection.color.rawValue).tag(LookSection.color)
-                }
-                .pickerStyle(.segmented)
-                if lookSection == .effect {
-                    studioOptions(style)
-                } else {
-                    colorOptions
-                }
-            } else {
-                colorOptions
-            }
-        }
-        .tint(accent)
-        .padding(.horizontal, 10)
-        .padding(.top, 8)
-        .background(panel, in: RoundedRectangle(cornerRadius: 10))
-        .disabled(!canEditEffects)
-    }
-
-    private func studioOptions(_ style: StudioStyle) -> some View {
-        let labels = style.controls
-        return VStack(spacing: 4) {
-            HStack(spacing: 12) {
-                lookSlider(labels.amount, value: $camera.look.effectTuning.amount, range: 0...1)
-                if style == .liquidChrome || style == .stageTan {
-                    lookSlider(labels.detail, value: $camera.look.effectTuning.detail, range: 0...1)
-                } else {
-                    lookSlider(labels.palette, value: $camera.look.effectTuning.palette, range: 0...1)
-                }
-            }
-            HStack(spacing: 12) {
-                if style == .liquidChrome {
-                    Picker(labels.palette, selection: $camera.look.effectTuning.metalFinish) {
-                        ForEach(MetalFinish.allCases, id: \.self) { finish in
-                            Text(finish.rawValue).tag(finish)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                } else if style == .stageTan {
-                    lookSlider(labels.palette, value: $camera.look.effectTuning.palette, range: 0...1)
-                    Menu {
-                        Picker("Tan tone", selection: $camera.look.effectTuning.tanTone) {
-                            ForEach(TanTone.allCases, id: \.self) { tone in
-                                Text(tone.rawValue).tag(tone)
-                            }
-                        }
-                    } label: {
-                        Label(camera.look.effectTuning.tanTone.rawValue, systemImage: "chevron.up.chevron.down")
-                            .font(.caption.weight(.semibold))
-                            .frame(minHeight: 44)
-                    }
-                    .accessibilityLabel("Tan tone")
-                    .accessibilityValue(camera.look.effectTuning.tanTone.rawValue)
-                } else {
-                    lookSlider(labels.detail, value: $camera.look.effectTuning.detail, range: 0...1)
-                }
-                resetLookButton("Reset effect") { camera.look.effectTuning = style.defaultTuning }
-            }
-            if style == .stageTan {
-                lookSlider("Vascular Detail", value: $camera.look.effectTuning.vascularDetail, range: 0...1)
-            }
-        }
-    }
-
-    private var colorOptions: some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 12) {
-                lookSlider("Saturation", value: $camera.look.tuning.saturation)
-                lookSlider("Contrast", value: $camera.look.tuning.contrast)
-            }
-            HStack(spacing: 12) {
-                lookSlider("Warmth", value: $camera.look.tuning.warmth)
-                lookSlider("Exposure", value: $camera.look.tuning.exposure, range: -1.5...1.5, step: 0.1, showsStops: true)
-            }
-            HStack(spacing: 12) {
-                if camera.look.filter != .original {
-                    lookSlider("Filter strength", value: $camera.look.tuning.intensity, range: 0...1)
-                } else {
-                    Spacer(minLength: 0)
-                }
-                resetLookButton("Reset color") { camera.look.tuning = LookTuning() }
-            }
-        }
-    }
-
-    private func resetLookButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 10)
-                .frame(minHeight: 44)
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func lookSlider(_ title: String, value: Binding<Double>, range: ClosedRange<Double> = -1...1,
-                            step: Double = 0.05, showsStops: Bool = false) -> some View {
-        let amount = value.wrappedValue
-        let reading = showsStops ? "\(amount.formatted(.number.precision(.fractionLength(1)))) EV"
-            : "\(Int((amount * 100).rounded()))%"
-        return VStack(alignment: .leading, spacing: 1) {
-            HStack {
-                Text(title)
-                Spacer(minLength: 4)
-                Text(reading).monospacedDigit().foregroundStyle(.secondary)
-            }
-            .font(.caption)
-            .accessibilityHidden(true)
-            Slider(value: value, in: range, step: step) { Text(title) }
-                .accessibilityValue(reading)
-        }
-    }
-
-    private var reshapeControls: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack {
-                Text("Waist & Belly")
-                    .font(.subheadline.weight(.medium))
-                Spacer(minLength: 4)
-                Text(camera.reshape.strength == 0 ? "Off" : "\(Int((camera.reshape.strength * 100).rounded()))%")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(camera.reshape.strength > 0 ? accent : Color.secondary)
-                    .accessibilityHidden(true)
-                Button {
-                    showReshapeOptions.toggle()
-                    if showReshapeOptions { showLookOptions = false }
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(showReshapeOptions ? accent : .white)
-                        .frame(width: 32, height: 28)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Reshape settings")
-            }
-            Slider(value: $camera.reshape.strength, in: 0...1, step: 0.05) {
-                Text("Waist and belly reshape strength")
-            }
-            .tint(accent)
-            if camera.reshape.strength > 0 {
-                Text(torsoStatusLabel)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(panel, in: RoundedRectangle(cornerRadius: 10))
-    }
-
-    private var reshapeOptions: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Picker("Reshape mode", selection: $camera.reshape.mode) {
-                ForEach(TorsoReshapeMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
-            }
-            .pickerStyle(.segmented)
-            if camera.reshape.mode == .manual {
-                Toggle("Follow hips", isOn: $camera.reshape.manual.followHips)
-                    .font(.subheadline)
-                    .tint(accent)
-                    .accessibilityHint("Moves the manual target with your hips")
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("Width").font(.caption)
-                        Slider(value: $camera.reshape.manual.width, in: ManualTorsoTarget.widthRange) { Text("Target width") }
-                    }
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("Height").font(.caption)
-                        Slider(value: $camera.reshape.manual.height, in: ManualTorsoTarget.heightRange) { Text("Target height") }
-                    }
-                    Button {
-                        let defaults = ManualTorsoTarget()
-                        camera.reshape.manual.center = defaults.center
-                        camera.reshape.manual.width = defaults.width
-                        camera.reshape.manual.height = defaults.height
-                        camera.reshape.manual.followOffset = defaults.followOffset
-                    } label: {
-                        Image(systemName: "arrow.counterclockwise")
-                            .font(.caption.weight(.semibold))
-                            .frame(width: 32, height: 32)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Reset manual target")
-                }
-                .tint(accent)
-                profilePicker(selection: $camera.reshape.manual.profile, manual: true)
-            } else {
-                HStack(spacing: 9) {
-                    Text("Lower").font(.caption)
-                    Slider(value: $camera.reshape.height, in: -1...1, step: 0.1) { Text("Reshape target height") }
-                        .tint(accent)
-                    Text("Higher").font(.caption)
-                    Button { camera.reshape.height = 0 } label: {
-                        Image(systemName: "arrow.counterclockwise")
-                            .font(.caption.weight(.semibold))
-                            .frame(width: 32, height: 32)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Reset reshape height")
-                }
-                profilePicker(selection: $camera.reshape.profile, manual: false)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(panel, in: RoundedRectangle(cornerRadius: 10))
-        .disabled(!canEditEffects)
     }
 
     private func profilePicker(selection: Binding<TorsoProfile>, manual: Bool) -> some View {
@@ -882,19 +840,6 @@ struct CameraView: View {
         case .tracking: return "Torso tracked"
         case .unavailable: return "Reshape unavailable"
         }
-    }
-
-    private func effectLabel(_ title: String, selected: Bool) -> some View {
-        HStack(spacing: 7) {
-            Text(title).lineLimit(1)
-            Spacer(minLength: 2)
-            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
-        }
-        .font(.subheadline.weight(.medium))
-        .foregroundStyle(selected ? accent : .white)
-        .padding(.horizontal, 12)
-        .frame(maxWidth: .infinity, minHeight: 44)
-        .background(panel, in: RoundedRectangle(cornerRadius: 10))
     }
 
     @ViewBuilder private var shutter: some View {

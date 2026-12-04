@@ -21,18 +21,30 @@ using namespace metal;
     return float4(overlay > 0.5f ? textured : depthColor, 1.0f);
 }
 
+// controls: x = sweep (1) or lines (0), y = sweep depth or line spacing in meters,
+//           z = sweep half width in meters, w = overlay strength.
+// shape:    x = depth scale in meters, y = output pixels per depth sample, z = line half width in pixels.
 [[stitchable]] float4 lidarBodyEffect(coreimage::sample_t video, coreimage::sample_t depth,
-                                      coreimage::sample_t person, float4 controls, float sensorLimit) {
+                                      coreimage::sample_t person, float4 controls, float4 shape) {
     const float coverage = smoothstep(0.30f, 0.80f, person.r) * smoothstep(0.54f, 0.93f, depth.g);
     if (coverage <= 0.0f) { return video; }
-    const float meters = depth.r / depth.g * sensorLimit;
+    const float valid = max(depth.g, 0.0001f);
+    const float meters = depth.r / valid * shape.x;
+    // Depth change per screen pixel. Measuring line width in pixels keeps contours thin and steady
+    // on flat areas facing the camera, where a width in meters would bloat into flickering patches.
+    const float slope = max(depth.b / valid / shape.y, 0.00001f);
     const bool sweeping = controls.x > 0.5f;
-    const float distance = sweeping ? abs(meters - controls.y)
+    const float metersAway = sweeping ? abs(meters - controls.y)
         : abs(fract(meters / controls.y + 0.5f) - 0.5f) * controls.y;
-    const float halfWidth = controls.z;
-    const float core = 1.0f - smoothstep(halfWidth * 0.32f, halfWidth, distance);
-    const float halo = 1.0f - smoothstep(halfWidth * 0.48f, halfWidth * 1.6f, distance);
+    const float pixelsAway = metersAway / slope;
+    const float halfWidth = sweeping ? max(controls.z / slope, shape.z) : shape.z;
+    const float core = 1.0f - smoothstep(halfWidth * 0.35f, halfWidth, pixelsAway);
+    const float halo = 1.0f - smoothstep(halfWidth * 0.6f, halfWidth * 2.4f, pixelsAway);
+    // Fade lines where they would pack closer than a few pixels, such as along the body's outline.
+    const float room = sweeping ? 1.0f : smoothstep(halfWidth * 2.5f, halfWidth * 5.0f, controls.y / slope);
+    const float strength = coverage * controls.w * room;
     const float3 tint = sweeping ? float3(0.28f, 0.84f, 0.98f) : float3(0.22f, 0.91f, 0.73f);
-    const float3 light = mix(tint * tint, float3(0.82f, 0.98f, 1.0f), core * 0.55f) * video.a;
-    return float4(mix(video.rgb, light, coverage * controls.w * (core * 0.68f + halo * 0.32f)), video.a);
+    const float3 light = mix(tint, float3(0.86f, 1.0f, 0.97f), core * 0.5f) * video.a;
+    const float3 lined = mix(video.rgb, light, strength * core * 0.85f);
+    return float4(lined + tint * tint * (strength * halo * 0.22f) * video.a, video.a);
 }
