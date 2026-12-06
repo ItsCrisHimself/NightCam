@@ -33,6 +33,13 @@ final class CameraModel: ObservableObject {
     @Published var lidar = LidarSettings() {
         didSet { engine.setLidar(lidar) }
     }
+    @Published var clone = CloneSettings() {
+        didSet { engine.setClone(clone) }
+    }
+    @Published private(set) var cloneStatus = CloneStatus.none
+    /// Which way the phone is standing, so on-screen text can face the right way when it's sideways.
+    @Published private(set) var turn = DeviceTurn.portrait
+    private let tilt = TiltWatcher()
 
     init() {
         crashReport = Diagnostics.start()
@@ -49,9 +56,15 @@ final class CameraModel: ObservableObject {
             case let .torsoTracking(status): self.torsoTracking = status
             case let .followedWaist(center): self.followedWaist = center
             case let .followedAbs(center): self.followedAbs = center
+            case let .clone(status): self.cloneStatus = status
             case let .notice(message, isError): self.notice = Notice(message: message, isError: isError)
             }
         }
+        tilt.onChange = { [weak self] turn in
+            self?.turn = turn
+            self?.engine.setTurn(turn)
+        }
+        tilt.start()
     }
 
     func selectMode(_ mode: CameraMode) {
@@ -80,6 +93,7 @@ struct CameraView: View {
         case absStrength, absDepth, absRows, absFollow, absWidth, absHeight
         case lidarView, lidarRange, relief, smoothing, detail, lidarSmooth, lineSpacing, lineThickness, sweepSpeed, sweepWidth, overlay
         case stacking, duration, farFocus
+        case cloneLength, cloneDelay
 
         var isWaist: Bool {
             switch self {
@@ -107,6 +121,7 @@ struct CameraView: View {
     @State private var selectedControl: AdjustControl?
     @State private var manualDragCenter: CGPoint?
     @State private var absDragCenter: CGPoint?
+    @State private var showsCloneOptions = false
 
     private let panel = Color(red: 0.098, green: 0.111, blue: 0.129)
     private let accent = Color(red: 1, green: 0.77, blue: 0.39)
@@ -131,6 +146,8 @@ struct CameraView: View {
                 Spacer(minLength: 0)
                 if !viewOnly { controls }
             }
+            cloneOverlay
+                .allowsHitTesting(false)
         }
         .background(.black)
         .persistentSystemOverlays(viewOnly ? .hidden : .automatic)
@@ -249,16 +266,20 @@ struct CameraView: View {
         .clipped()
     }
 
+    // Sideways, the frame is turned for recording, so the portrait guides wouldn't line up. The waist and
+    // abs follow your hips instead.
+    private var sidewaysVideo: Bool { camera.mode == .video && camera.turn.isSideways }
+
     private var showsManualGuide: Bool {
-        !viewOnly && canEditEffects && camera.mode.supportsReshape && camera.reshape.mode == .manual
+        !viewOnly && !sidewaysVideo && canEditEffects && camera.mode.supportsReshape && camera.reshape.mode == .manual
             && (camera.reshape.strength > 0 || showAdjustments && activeControl?.isWaist == true)
             && (!camera.reshape.isFollowingHips || camera.followedWaist != nil)
     }
 
     // Only while editing the abs, so the guide doesn't sit over your stomach while you pose.
     private var showsAbsGuide: Bool {
-        !viewOnly && canEditEffects && camera.mode.supportsReshape && showAdjustments && activeControl?.isAbs == true
-            && (!camera.absSettings.isFollowingHips || camera.followedAbs != nil)
+        !viewOnly && !sidewaysVideo && canEditEffects && camera.mode.supportsReshape && showAdjustments
+            && activeControl?.isAbs == true && (!camera.absSettings.isFollowingHips || camera.followedAbs != nil)
     }
 
     private func absGuide(in viewSize: CGSize) -> some View {
@@ -315,6 +336,9 @@ struct CameraView: View {
     }
 
     private var alignmentHint: String? {
+        if sidewaysVideo, !viewOnly, showAdjustments, activeControl?.isWaist == true || activeControl?.isAbs == true {
+            return "Phone sideways: the waist and abs follow your hips"
+        }
         if showsAbsGuide {
             return "Fit the box from under your chest to your belt line"
         }
@@ -544,7 +568,8 @@ struct CameraView: View {
                 ? [.waist, .waistMode, .followHips, .targetWidth, .targetHeight, .bodyPosition]
                 : [.waist, .waistMode, .trackHeight, .bodyPosition]
             let sixPack: [AdjustControl] = [.absStrength, .absDepth, .absRows, .absFollow, .absWidth, .absHeight]
-            return look + waist + sixPack
+            let clone: [AdjustControl] = camera.mode == .video ? [.cloneLength, .cloneDelay] : []
+            return look + waist + sixPack + clone
         }
     }
 
@@ -618,6 +643,8 @@ struct CameraView: View {
         case .stacking: return "Stacking"
         case .duration: return "Duration"
         case .farFocus: return "Focus"
+        case .cloneLength: return "Clone length"
+        case .cloneDelay: return "Clone delay"
         }
     }
 
@@ -795,6 +822,18 @@ struct CameraView: View {
                 }
             }
             .disabled(exposureLocked || !camera.info.supportsFarFocus)
+        case .cloneLength:
+            Picker(controlTitle(control), selection: $camera.clone.length) {
+                ForEach(CloneSettings.lengths, id: \.self) { seconds in Text("\(seconds) s").tag(seconds) }
+            }
+            .pickerStyle(.segmented)
+            .disabled(camera.cloneStatus.isBusy)
+        case .cloneDelay:
+            Picker(controlTitle(control), selection: $camera.clone.delay) {
+                ForEach(CloneSettings.delays, id: \.self) { seconds in Text("\(seconds) s wait").tag(seconds) }
+            }
+            .pickerStyle(.segmented)
+            .disabled(camera.cloneStatus.isBusy)
         }
     }
 
@@ -923,6 +962,7 @@ struct CameraView: View {
                 .buttonStyle(.plain)
                 .accessibilityHint(showAdjustments ? "Closes camera adjustments" : "Opens camera adjustments")
                 .disabled(!canEditEffects)
+                if camera.mode == .video { cloneButton }
                 Spacer()
                 if camera.mode == .lidar, camera.activity != .unavailable { lidarPhotoButton }
                 switchCameraButton
@@ -930,6 +970,76 @@ struct CameraView: View {
             shutter
         }
         .padding(.horizontal, 8)
+    }
+
+    private var cloneButton: some View {
+        let ready = camera.cloneStatus == .ready
+        let enabled = camera.activity == .ready && !camera.cloneStatus.isBusy
+        return Button {
+            if ready { showsCloneOptions = true }
+            else { camera.engine.startClone() }
+        } label: {
+            Image(systemName: "person.2.fill")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(ready ? accent : .white)
+                .frame(width: 44, height: 44)
+                .background(.black.opacity(0.65), in: Circle())
+                .overlay(Circle().strokeBorder(accent.opacity(ready ? 0.8 : 0), lineWidth: 1.5))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(ready ? "Clone options" : "Record a clone")
+        .accessibilityHint(ready ? "Record a new clone or remove this one" : "Counts down, then records you as a clone")
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.45)
+        .confirmationDialog("Clone", isPresented: $showsCloneOptions, titleVisibility: .hidden) {
+            Button("Record a new clone") { camera.engine.startClone() }
+            Button("Remove clone", role: .destructive) { camera.engine.removeClone() }
+        }
+    }
+
+    // Big enough to read from where you stand, and turned to face you when the phone is sideways.
+    @ViewBuilder private var cloneOverlay: some View {
+        switch camera.cloneStatus {
+        case let .countdown(seconds):
+            cloneCount(seconds, caption: "Get into place for your clone", color: .white)
+        case let .capturing(seconds):
+            cloneCount(seconds, caption: "Recording your clone", color: Color(red: 1, green: 0.36, blue: 0.33))
+        case let .recordCountdown(seconds):
+            cloneCount(seconds, caption: "Recording starts", color: accent)
+        case .saving:
+            HStack(spacing: 8) {
+                ProgressView().tint(accent)
+                Text("Placing your clone").font(.headline)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.black.opacity(0.75), in: Capsule())
+            .rotationEffect(uprightAngle)
+        case .none, .ready:
+            EmptyView()
+        }
+    }
+
+    private func cloneCount(_ seconds: Int, caption: String, color: Color) -> some View {
+        VStack(spacing: 2) {
+            Text("\(seconds)")
+                .font(.system(size: 132, weight: .heavy, design: .rounded))
+                .monospacedDigit()
+            Text(caption)
+                .font(.title3.weight(.semibold))
+        }
+        .foregroundStyle(color)
+        .shadow(color: .black.opacity(0.85), radius: 8)
+        .rotationEffect(uprightAngle)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var uprightAngle: Angle {
+        switch camera.turn {
+        case .portrait: return .zero
+        case .topLeft: return .degrees(90)
+        case .topRight: return .degrees(-90)
+        }
     }
 
     private var lidarPhotoButton: some View {
@@ -1047,7 +1157,9 @@ struct CameraView: View {
     private var captureButton: some View {
         let video = camera.mode.recordsVideo
         let long = camera.mode == .longExposure
+        // A clone countdown or capture can be cancelled with the shutter too.
         let stopping = camera.activity == .recording || camera.activity == .startingVideo
+            || camera.cloneStatus.isBusy && camera.cloneStatus != .saving
         return Button { camera.engine.shutter() } label: {
             ZStack {
                 Circle().strokeBorder(.white.opacity(0.9), lineWidth: 2)

@@ -56,6 +56,7 @@ enum CameraEvent {
     case torsoTracking(TorsoTrackingStatus)
     case followedWaist(CGPoint?)
     case followedAbs(CGPoint?)
+    case clone(CloneStatus)
     case notice(String, isError: Bool)
 }
 
@@ -68,6 +69,7 @@ enum CameraFailure: LocalizedError {
     case photoPermission, photoProcessing, videoSetup, videoWriting, emptyVideo, saveFailed
     case exposureUnavailable, exposureNoFrames, exposureProcessing
     case lidarUnavailable, lidarProcessing, lidarNoFrames
+    case cloneFailed
 
     var errorDescription: String? {
         switch self {
@@ -87,6 +89,7 @@ enum CameraFailure: LocalizedError {
         case .lidarUnavailable: return "This camera doesn't support depth capture."
         case .lidarProcessing: return "NightCam couldn't render the LiDAR view."
         case .lidarNoFrames: return "NightCam hasn't received a LiDAR frame yet."
+        case .cloneFailed: return "NightCam couldn't record your clone. Stand fully in view and try again."
         }
     }
 }

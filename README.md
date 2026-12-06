@@ -56,6 +56,16 @@ In Photo or Video, tap **Adjust** and raise **Abs** to shade a six-pack onto you
 
 Abs only darken and brighten your real skin, so your own color, texture, and lighting stay underneath. They're lit as if from above, so they look most natural facing the camera with overhead light. They're painted shading rather than real shape, so they're less convincing turned sideways. Abs work with Waist & Belly and with any filter, and they're saved in photos and videos.
 
+## Clone
+
+In Video, stand the phone sideways on a tripod for a wide 16:9 picture. Tap the two-person button next to **Adjust**. After a countdown, NightCam records you for the **Clone length** you chose (15, 30, or 60 seconds) and cuts out just your body. Stand on one side of the frame and pose; it stops by itself. Then walk to the other side: your clone stays where it was recorded and moves the way you did, while you're live next to it. If you step in front of it, you stay in front.
+
+Press record when you're ready. Recording also counts down (**Clone delay**: 5, 10, or 15 seconds) so you can walk into place, and the clone starts from its beginning when recording starts. It plays once, so the saved video never jumps back; if you keep recording past its length, it holds its last pose. Before you record, the preview loops the clone, blending its end into its start. It loops most smoothly if you finish the clone in the pose you started with.
+
+The waist and abs edits on your clone are kept from when you recorded it, and on the live you they follow your hips. Any filter is applied once to the whole picture, so you and your clone match. Don't touch the phone or change the lens between recording the clone and recording the video, and keep the lighting the same. Tap the two-person button again to record a new clone or remove it. The shutter cancels a countdown.
+
+When the phone is sideways in Video, the saved video is landscape. The waist and abs follow your hips and their guides are hidden. Photo still saves portrait photos.
+
 ## If NightCam closes unexpectedly
 
 On the next launch, a banner says what NightCam was doing when it closed and, when available, the system's reason. Tap × to dismiss it. This stays on the phone.
