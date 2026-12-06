@@ -4,7 +4,7 @@ Offline camera for iOS 16 or later. Capture filtered photos, record 1080p or 4K 
 
 The preview fills the screen by default. Tap **View Only** to hide the camera controls and **Controls** to bring them back. **Fit** shows the full camera frame, including the edges cropped by **Fill**. Tap **Adjust** for filters, reshaping, and long-exposure settings. Adjust shows one setting at a time: tap a name in the bottom row, then drag its slider. The arrow beside a slider resets it. While Adjust is open, the mode buttons and zoom slider hide so more of the preview stays visible.
 
-Zoom with the slider above the mode buttons (beside the preview when sideways) or by pinching. It shows how far in you are, from 0% (the widest the camera goes, 0.5× on the back) to 100% (the closest), with the matching × value under it. It works on the front and back cameras; switching cameras starts back at 1×.
+Zoom with the slider above the mode buttons (beside the preview when sideways) or by pinching. It shows how far in you are, from 0% (the widest the camera goes, 0.5Ã— on the back) to 100% (the closest), with the matching Ã— value under it. It works on the front and back cameras; switching cameras starts back at 1Ã—.
 
 ## LiDAR
 

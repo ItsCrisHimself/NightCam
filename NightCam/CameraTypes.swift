@@ -45,7 +45,7 @@ struct CameraInfo {
     var front = false
     var lenses = [CameraLens]()
     var zoom: CGFloat = 1
-    /// The zoom range of the camera in use, as the Camera app shows it (0.5× is the ultra wide).
+    /// The zoom range of the camera in use, as the Camera app shows it (0.5Ã— is the ultra wide).
     var minZoom: CGFloat = 1
     var maxZoom: CGFloat = 1
     var supportsFarFocus = false

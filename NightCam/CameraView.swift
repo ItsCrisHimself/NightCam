@@ -338,9 +338,8 @@ struct CameraView: View {
             .simultaneousGesture(MagnificationGesture()
                 .updating($pinchStart) { value, start, _ in
                     // Starts from the current zoom every pinch, even if the last one was cut off.
-                    let base = start ?? camera.info.zoom
-                    start = base
-                    camera.engine.zoom(base * value)
+                    if start == nil { start = camera.info.zoom }
+                    camera.engine.zoom((start ?? 1) * value)
                 })
         }
         .clipped()
@@ -502,27 +501,44 @@ struct CameraView: View {
     private var showsZoom: Bool { camera.mode != .lidar }
 
     /// The camera's zoom range. Before the camera reports one, a typical range keeps the slider usable.
-    private var zoomRange: (low: Double, high: Double) {
+    private var zoomLow: Double {
         let low = Double(camera.info.minZoom)
         let high = Double(camera.info.maxZoom)
-        return high > low * 1.01 ? (low, high) : (1, 10)
+        if high > low * 1.01 { return low }
+        return 1
+    }
+
+    private var zoomHigh: Double {
+        let low = Double(camera.info.minZoom)
+        let high = Double(camera.info.maxZoom)
+        if high > low * 1.01 { return high }
+        return 10
     }
 
     /// 0% is the widest the camera goes and 100% the closest. The steps are even to the eye, like a pinch.
     private func zoomFraction(_ zoom: Double) -> Double {
-        let range = zoomRange
-        return min(1, max(0, log(max(zoom, range.low) / range.low) / log(range.high / range.low)))
+        let low = zoomLow
+        let high = zoomHigh
+        let fraction = Foundation.log(Swift.max(zoom, low) / low) / Foundation.log(high / low)
+        return Swift.min(1, Swift.max(0, fraction))
     }
 
     private func zoomValue(_ fraction: Double) -> Double {
-        let range = zoomRange
-        return range.low * pow(range.high / range.low, fraction)
+        let low = zoomLow
+        let high = zoomHigh
+        return low * Foundation.pow(high / low, fraction)
     }
 
     private var zoomSlider: some View {
-        let fraction = zoomDraft ?? zoomFraction(Double(camera.info.zoom))
-        let zoom = zoomDraft.map(zoomValue) ?? Double(camera.info.zoom)
+        let shownZoom = Double(camera.info.zoom)
+        var fraction = zoomFraction(shownZoom)
+        var zoom = shownZoom
+        if let draft = zoomDraft {
+            fraction = draft
+            zoom = zoomValue(draft)
+        }
         let percent = Int((fraction * 100).rounded())
+        let times = String(format: "%.1fÃ—", zoom)
         return HStack(spacing: 10) {
             Image(systemName: "minus.magnifyingglass")
                 .font(.system(size: 15, weight: .semibold))
@@ -535,14 +551,14 @@ struct CameraView: View {
             })
             .tint(accent)
             .accessibilityLabel("Zoom")
-            .accessibilityValue("\(percent) percent, \(zoom.formatted(.number.precision(.fractionLength(1)))) times")
+            .accessibilityValue("\(percent) percent, \(times)")
             Image(systemName: "plus.magnifyingglass")
                 .font(.system(size: 15, weight: .semibold))
                 .accessibilityHidden(true)
             VStack(alignment: .trailing, spacing: 0) {
                 Text("\(percent)%")
                     .font(.system(size: 14, weight: .bold).monospacedDigit())
-                Text("\(zoom.formatted(.number.precision(.fractionLength(1))))×")
+                Text(times)
                     .font(.system(size: 11, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
