@@ -32,6 +32,10 @@ final class CameraModel: ObservableObject {
     @Published var clone = CloneSettings() {
         didSet { engine.setClone(clone) }
     }
+    /// 4K instead of 1080p in Video.
+    @Published var fullResolution = false {
+        didSet { engine.setFullResolution(fullResolution) }
+    }
     @Published private(set) var cloneStatus = CloneStatus.none
     /// Which way the phone is standing. The whole app turns to match.
     @Published private(set) var turn = DeviceTurn.portrait
@@ -248,6 +252,7 @@ struct CameraView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(framing == .fill ? "Fit full camera frame" : "Fill the screen")
+                if camera.mode == .video { resolutionButton }
                 if sidewaysLayout {
                     adjustButton
                     if camera.mode == .video { cloneButton }
@@ -897,6 +902,25 @@ struct CameraView: View {
         .padding(3)
         .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 21, style: .continuous))
         .fixedSize()
+    }
+
+    // Like the Camera app's resolution switch. Changing it restarts the camera, so not while busy.
+    private var resolutionButton: some View {
+        let full = camera.fullResolution
+        let enabled = camera.activity == .ready && !camera.cloneStatus.isBusy
+        return Button { camera.fullResolution.toggle() } label: {
+            Text(full ? "4K" : "HD")
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(full ? accent : .white)
+                .frame(minWidth: 50, minHeight: 44)
+                .background(.black.opacity(0.62), in: Capsule())
+                .overlay(Capsule().strokeBorder(accent.opacity(full ? 0.7 : 0), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(full ? "4K video" : "HD video")
+        .accessibilityHint(full ? "Switches to 1080p" : "Switches to 4K")
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.45)
     }
 
     private var adjustButton: some View {

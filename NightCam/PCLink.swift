@@ -1,14 +1,18 @@
 import CoreImage
+import CoreMedia
 import Darwin
 import Foundation
-import ImageIO
 import Metal
+import VideoToolbox
 
 /// Sends the live picture, as the preview shows it, to NightCam Viewer on a computer over the USB cable.
 ///
 /// It listens only on the phone's own loopback address. A computer reaches that through the cable, using
 /// Apple's USB service (the one iTunes, Apple Devices and Sideloadly use); Wi-Fi and the internet can't
 /// connect to it. Nothing is encoded unless a viewer is connected.
+///
+/// The picture goes as H.264 from the phone's hardware encoder at the camera's full size, up to 4K, so 4K
+/// stays smooth even on a USB 2 cable.
 final class PCLink {
     static let port: UInt16 = 52_810
 
@@ -21,22 +25,27 @@ final class PCLink {
     }
 
     private enum Message: UInt8 {
-        case hello = 0, frame = 1, status = 2
+        case hello = 0, status = 2, video = 3
     }
 
-    private static let maxLongSide: CGFloat = 1920
     private static let frameInterval = 1.0 / 30
-    private static let quality = 0.72
+    private static let startCode: [UInt8] = [0, 0, 0, 1]
 
     private let queue = DispatchQueue(label: "com.nightcam.pclink", qos: .userInitiated)
     private let context: CIContext
-    private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    // The stream is tagged BT.709, like iPhone video, so colors match on the computer.
+    private let colorSpace = CGColorSpace(name: CGColorSpace.itur_709) ?? CGColorSpaceCreateDeviceRGB()
 
     // Only touched on `queue`.
     private var listener: Int32 = -1
     private var acceptSource: DispatchSourceRead?
     private var client: Int32 = -1
     private var status = Status()
+    private var session: VTCompressionSession?
+    private var sessionSize = CGSize.zero
+    private var sessionTurned = false
+    private var sessionGeneration = 0
+    private var needsKeyFrame = true
 
     // Read from the camera queue, so guarded by the lock.
     private let lock = NSLock()
@@ -95,8 +104,8 @@ final class PCLink {
         }
     }
 
-    /// Called with every preview frame. Frames are skipped while the last one is still on its way, so a
-    /// slow cable never holds up the camera.
+    /// Called with every preview frame. Frames are skipped while the last one is still being encoded, so
+    /// the stream never holds up the camera.
     func offer(_ image: CIImage) {
         lock.lock()
         let now = ProcessInfo.processInfo.systemUptime
@@ -108,10 +117,13 @@ final class PCLink {
         lastFrame = now
         lock.unlock()
         queue.async { [self] in
-            if client >= 0, let jpeg = encode(image) { send(.frame, jpeg) }
-            lock.lock()
-            encoding = false
-            lock.unlock()
+            // When a frame goes to the encoder, its output handler clears `encoding`.
+            guard client >= 0, encode(image, at: now) else {
+                lock.lock()
+                encoding = false
+                lock.unlock()
+                return
+            }
         }
     }
 
@@ -122,6 +134,8 @@ final class PCLink {
             sendStatus()
         }
     }
+
+    // MARK: Connection
 
     private func acceptViewer() {
         let fd = accept(listener, nil, nil)
@@ -135,8 +149,9 @@ final class PCLink {
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK)
         client = fd
+        needsKeyFrame = true
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-        let hello = try? JSONSerialization.data(withJSONObject: ["app": "NightCam", "version": version, "protocol": 1])
+        let hello = try? JSONSerialization.data(withJSONObject: ["app": "NightCam", "version": version, "protocol": 2])
         send(.hello, hello ?? Data())
         sendStatus()
         guard client >= 0 else { return }
@@ -149,7 +164,9 @@ final class PCLink {
     private func dropViewer() {
         lock.lock()
         connected = false
+        encoding = false
         lock.unlock()
+        endSession()
         guard client >= 0 else { return }
         close(client)
         client = -1
@@ -161,18 +178,191 @@ final class PCLink {
         send(.status, data)
     }
 
-    private func encode(_ image: CIImage) -> Data? {
-        let extent = image.extent
-        guard !extent.isInfinite, extent.width >= 2, extent.height >= 2 else { return nil }
-        var picture = image.transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
-        let scale = min(1, Self.maxLongSide / max(extent.width, extent.height))
-        if scale < 1 {
-            picture = picture.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        }
-        let size = CGRect(x: 0, y: 0, width: floor(extent.width * scale), height: floor(extent.height * scale))
-        let options = [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: Self.quality]
-        return context.jpegRepresentation(of: picture.cropped(to: size), colorSpace: colorSpace, options: options)
+    // MARK: Encoding
+
+    /// The camera's own size, kept within 4K so every H.264 decoder can play it.
+    private static func streamSize(for size: CGSize) -> CGSize {
+        let scale = min(1, 3840 / max(size.width, size.height), 2160 / min(size.width, size.height))
+        let width = max(16, Int(size.width * scale) & ~1)
+        let height = max(16, Int(size.height * scale) & ~1)
+        return CGSize(width: width, height: height)
     }
+
+    private func encode(_ image: CIImage, at time: Double) -> Bool {
+        let extent = image.extent
+        guard !extent.isInfinite, extent.width >= 16, extent.height >= 16 else { return false }
+        // An upright frame goes turned a quarter clockwise: hardware encoders and decoders take 4K wide but
+        // not 4K tall. The viewer turns it back.
+        let turned = extent.height > extent.width
+        var source = image.transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
+        var sourceSize = extent.size
+        if turned {
+            source = source.transformed(by: CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: extent.width))
+            sourceSize = CGSize(width: extent.height, height: extent.width)
+        }
+        let size = Self.streamSize(for: sourceSize)
+        if session == nil || size != sessionSize || turned != sessionTurned {
+            guard startSession(size) else { return false }
+            sessionTurned = turned
+        }
+        guard let session = session, let pool = VTCompressionSessionGetPixelBufferPool(session) else { return false }
+        var created: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &created) == kCVReturnSuccess, let buffer = created else {
+            return false
+        }
+        CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+        let placed = source
+            .transformed(by: CGAffineTransform(scaleX: size.width / sourceSize.width, y: size.height / sourceSize.height))
+        context.render(placed, to: buffer, bounds: CGRect(origin: .zero, size: size), colorSpace: colorSpace)
+
+        let options: CFDictionary? = needsKeyFrame ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary : nil
+        let generation = sessionGeneration
+        let result = VTCompressionSessionEncodeFrame(
+            session, imageBuffer: buffer, presentationTimeStamp: CMTime(seconds: time, preferredTimescale: 1_000_000),
+            duration: .invalid, frameProperties: options, infoFlagsOut: nil
+        ) { [weak self] status, _, sample in
+            guard let self = self else { return }
+            self.queue.async { self.encoded(status, sample, generation: generation, turned: turned) }
+        }
+        guard result == noErr else { return false }
+        needsKeyFrame = false
+        return true
+    }
+
+    private func encoded(_ status: OSStatus, _ sample: CMSampleBuffer?, generation: Int, turned: Bool) {
+        // A frame from a session that was replaced already had `encoding` cleared.
+        guard generation == sessionGeneration else { return }
+        defer {
+            lock.lock()
+            encoding = false
+            lock.unlock()
+        }
+        guard status == noErr, let sample = sample, client >= 0 else {
+            needsKeyFrame = true
+            return
+        }
+        guard let payload = Self.annexB(sample, turned: turned) else { return }
+        send(.video, payload)
+    }
+
+    /// The frame as the viewer wants it: flags (1 keyframe, 2 turned), a timestamp in microseconds, then the
+    /// picture as Annex B H.264 with the stream settings in front of every keyframe.
+    private static func annexB(_ sample: CMSampleBuffer, turned: Bool) -> Data? {
+        guard let block = CMSampleBufferGetDataBuffer(sample),
+              let format = CMSampleBufferGetFormatDescription(sample) else { return nil }
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
+        let key = !(attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false)
+
+        var payload = Data([(key ? 1 : 0) | (turned ? 2 : 0)])
+        let time = CMSampleBufferGetPresentationTimeStamp(sample)
+        var micros = UInt64(max(0, time.isNumeric ? time.seconds * 1_000_000 : 0)).bigEndian
+        payload.append(Data(bytes: &micros, count: 8))
+
+        var lengthSize: Int32 = 4
+        if key {
+            var count = 0
+            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: 0, parameterSetPointerOut: nil,
+                                                               parameterSetSizeOut: nil, parameterSetCountOut: &count,
+                                                               nalUnitHeaderLengthOut: &lengthSize)
+            for index in 0..<count {
+                var pointer: UnsafePointer<UInt8>?
+                var size = 0
+                guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    format, parameterSetIndex: index, parameterSetPointerOut: &pointer, parameterSetSizeOut: &size,
+                    parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr, let pointer = pointer else { return nil }
+                payload.append(contentsOf: startCode)
+                payload.append(pointer, count: size)
+            }
+        } else {
+            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: 0, parameterSetPointerOut: nil,
+                                                               parameterSetSizeOut: nil, parameterSetCountOut: nil,
+                                                               nalUnitHeaderLengthOut: &lengthSize)
+        }
+
+        let total = CMBlockBufferGetDataLength(block)
+        var avcc = Data(count: total)
+        let copied = avcc.withUnsafeMutableBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return -1 }
+            return CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: total, destination: base)
+        }
+        guard copied == noErr, (1...4).contains(lengthSize) else { return nil }
+        let prefix = Int(lengthSize)
+        var offset = 0
+        while offset + prefix <= total {
+            var length = 0
+            for byte in avcc[offset..<offset + prefix] { length = length << 8 | Int(byte) }
+            offset += prefix
+            guard length > 0, offset + length <= total else { break }
+            payload.append(contentsOf: startCode)
+            payload.append(avcc[offset..<offset + length])
+            offset += length
+        }
+        return payload
+    }
+
+    private func startSession(_ size: CGSize) -> Bool {
+        endSession()
+        let source: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey: Int(size.width),
+            kCVPixelBufferHeightKey: Int(size.height),
+            kCVPixelBufferIOSurfacePropertiesKey: [String: Any](),
+            kCVPixelBufferMetalCompatibilityKey: true
+        ]
+        // Low-latency rate control sends each frame as soon as it's encoded.
+        var created: VTCompressionSession?
+        for specification in [[kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true] as CFDictionary, nil] {
+            let result = VTCompressionSessionCreate(
+                allocator: nil, width: Int32(size.width), height: Int32(size.height), codecType: kCMVideoCodecType_H264,
+                encoderSpecification: specification, imageBufferAttributes: source as CFDictionary,
+                compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &created)
+            if result == noErr, created != nil { break }
+            created = nil
+        }
+        guard let session = created else {
+            Diagnostics.step("couldn't start the USB viewer encoder at \(Int(size.width))x\(Int(size.height))")
+            return false
+        }
+        // About 50 Mbit/s at 4K and 12 Mbit/s at 1080p, a small part of even a USB 2 cable.
+        let bitRate = Int(size.width * size.height * 30 * 0.2)
+        let properties: [CFString: Any] = [
+            kVTCompressionPropertyKey_RealTime: kCFBooleanTrue as Any,
+            kVTCompressionPropertyKey_ProfileLevel: kVTProfileLevel_H264_High_AutoLevel,
+            kVTCompressionPropertyKey_AllowFrameReordering: kCFBooleanFalse as Any,
+            kVTCompressionPropertyKey_ExpectedFrameRate: 30,
+            kVTCompressionPropertyKey_MaxKeyFrameInterval: 60,
+            kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: 2,
+            kVTCompressionPropertyKey_AverageBitRate: bitRate,
+            kVTCompressionPropertyKey_ColorPrimaries: kCVImageBufferColorPrimaries_ITU_R_709_2,
+            kVTCompressionPropertyKey_TransferFunction: kCVImageBufferTransferFunction_ITU_R_709_2,
+            kVTCompressionPropertyKey_YCbCrMatrix: kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        ]
+        for (key, value) in properties {
+            VTSessionSetProperty(session, key: key, value: value as CFTypeRef)
+        }
+        VTCompressionSessionPrepareToEncodeFrames(session)
+        self.session = session
+        sessionSize = size
+        sessionGeneration += 1
+        needsKeyFrame = true
+        return true
+    }
+
+    private func endSession() {
+        guard let session = session else { return }
+        VTCompressionSessionInvalidate(session)
+        self.session = nil
+        sessionSize = .zero
+        sessionGeneration += 1
+        needsKeyFrame = true
+        lock.lock()
+        encoding = false
+        lock.unlock()
+    }
+
+    // MARK: Sending
 
     /// Each message is a type byte, a big-endian length, then the payload.
     private func send(_ type: Message, _ payload: Data) {

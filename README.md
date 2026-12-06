@@ -1,6 +1,6 @@
 # NightCam
 
-Offline camera for iOS 16 or later. Capture filtered photos, record 1080p video with sound, or stack a long exposure and save it to Photos.
+Offline camera for iOS 16 or later. Capture filtered photos, record 1080p or 4K video with sound, or stack a long exposure and save it to Photos.
 
 The preview fills the screen by default. Tap **View Only** to hide the camera controls and **Controls** to bring them back. **Fit** shows the full camera frame, including the edges cropped by **Fill**. Tap **Adjust** for filters, reshaping, and long-exposure settings. Adjust shows one setting at a time: tap a name in the bottom row, then drag its slider. The arrow beside a slider resets it. While Adjust is open, the mode and lens buttons hide so more of the preview stays visible.
 
@@ -68,9 +68,11 @@ The volume buttons and a Bluetooth selfie remote work as the shutter, like in th
 
 ## Watch on your PC over USB
 
-Run **NightCamViewer.exe** on your Windows PC (it needs Apple Devices or iTunes installed, which Sideloadly already uses, and .NET 10 Desktop Runtime). Plug your iPhone in with a cable and open NightCam. The viewer shows NightCam's live picture with your filter, waist edit, and clones, plus the REC timer and the clone and recording countdowns, big enough to read from across the room. Double-click or press **F11** for full screen, **Esc** to leave it, and **T** to keep the window on top.
+Run **NightCamViewer.exe** on your Windows PC. It needs Apple Devices or iTunes (Sideloadly already uses them), .NET 10 Desktop Runtime, and the WebView2 Runtime that comes with Windows 11. Plug your iPhone in with a cable and open NightCam. The viewer shows NightCam's live picture with your filter, waist edit, and clones, plus the REC timer and the clone and recording countdowns, big enough to read from across the room. Double-click or press **F11** for full screen, **Esc** to leave it, **T** to keep the window on top, and **I** to show the picture size and frame rate.
 
-The picture only travels through the cable. NightCam listens on the phone's own internal address, which Wi-Fi and the internet can't reach, and the viewer only connects to phones plugged in by USB. The viewer itself doesn't accept any connections. It shows NightCam only, not the rest of your phone.
+The picture is sent at the camera's full size as H.264 from the phone's hardware encoder and decoded by the PC's graphics card, so 4K stays smooth even on a USB 2 cable. In Video, tap **HD** next to **Fit** to switch to **4K**: the camera, the saved video, and the viewer all go to 3840 × 2160. Switching restarts the camera, which removes placed clones. 4K makes the phone work harder, so it can get warm sooner.
+
+The picture only travels through the cable. NightCam listens on the phone's own internal address, which Wi-Fi and the internet can't reach, and the viewer only connects to phones plugged in by USB. The viewer doesn't accept any connections, and its screen is built in, so it loads nothing from the internet. It shows NightCam only, not the rest of your phone.
 
 ## If NightCam closes unexpectedly
 

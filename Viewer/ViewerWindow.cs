@@ -1,52 +1,35 @@
 using System.Buffers;
-using System.Diagnostics;
+using System.Collections.Concurrent;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Media.Animation;
-using System.Windows.Media.Imaging;
-using System.Windows.Shapes;
 using System.Windows.Threading;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.Wpf;
 
 namespace NightCamViewer;
 
-/// Shows NightCam's live picture full size, with the phone's recording state and countdowns on top.
+/// Shows NightCam's live picture with the phone's recording state and countdowns on top.
 sealed class ViewerWindow : Window
 {
-    static readonly Brush Gold = Frozen(new SolidColorBrush(Color.FromRgb(255, 196, 99)));
-    static readonly Brush Red = Frozen(new SolidColorBrush(Color.FromRgb(255, 92, 84)));
-    static readonly Brush Pill = Frozen(new SolidColorBrush(Color.FromArgb(200, 0, 0, 0)));
-    static readonly Brush Soft = Frozen(new SolidColorBrush(Color.FromArgb(170, 255, 255, 255)));
-
-    readonly FrameDecoder decoder = new();
-    readonly PhoneLink link;
-
-    readonly Image picture = new() { Stretch = Stretch.Uniform };
-    readonly Border messagePanel;
-    readonly TextBlock messageTitle = Text(26, FontWeights.SemiBold, Brushes.White);
-    readonly TextBlock messageDetail = Text(16, FontWeights.Normal, Soft);
-    readonly Border recordingBadge;
-    readonly TextBlock recordingTime = Text(18, FontWeights.Bold, Brushes.White);
-    readonly StackPanel countdownPanel;
-    readonly TextBlock countdownNumber = Text(220, FontWeights.Heavy, Brushes.White);
-    readonly TextBlock countdownCaption = Text(30, FontWeights.SemiBold, Brushes.White);
-    readonly Border hint;
-
-    readonly Stopwatch recordingClock = new();
-    readonly DispatcherTimer ticker;
-    readonly DispatcherTimer cursorTimer;
-
-    WriteableBitmap? bitmap;
-    DecodedFrame? latest;
-    int drawQueued;
-    LinkState state = LinkState.NoPhone;
+    readonly PhoneLink link = new();
+    readonly WebView2 web = new() { DefaultBackgroundColor = System.Drawing.Color.Black };
+    readonly ConcurrentQueue<VideoChunk> chunks = new();
+    CoreWebView2Environment? environment;
+    bool pageReady;
+    int pumpQueued;
+    bool skipToKey;
+    string state = nameof(LinkState.NoPhone);
+    PhoneStatus status = PhoneStatus.Idle;
     WindowState stateBeforeFullScreen = WindowState.Normal;
 
     public ViewerWindow()
     {
-        link = new PhoneLink(decoder);
         Title = "NightCam Viewer";
         Width = 1280;
         Height = 760;
@@ -54,122 +37,126 @@ sealed class ViewerWindow : Window
         MinHeight = 300;
         Background = Brushes.Black;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
-        RenderOptions.SetBitmapScalingMode(picture, BitmapScalingMode.HighQuality);
+        Content = web;
 
-        messagePanel = new Border
+        link.StateChanged += newState => Dispatcher.InvokeAsync(() =>
         {
-            Background = Pill,
-            CornerRadius = new CornerRadius(18),
-            Padding = new Thickness(32, 22, 32, 24),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Child = Stack(messageTitle, messageDetail, Spaced(Text(13, FontWeights.Normal, Soft,
-                "USB cable only. Nothing goes over Wi-Fi or the internet."), 14)),
-        };
-        messageDetail.Margin = new Thickness(0, 8, 0, 0);
-
-        var dot = new Ellipse { Width = 14, Height = 14, Fill = Red, Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center };
-        var blink = new DoubleAnimation(1, 0.25, TimeSpan.FromSeconds(0.8)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever };
-        dot.BeginAnimation(OpacityProperty, blink);
-        var badgeRow = new StackPanel { Orientation = Orientation.Horizontal };
-        badgeRow.Children.Add(dot);
-        badgeRow.Children.Add(recordingTime);
-        recordingBadge = new Border
+            state = newState.ToString();
+            if (newState != LinkState.Connected) DropQueuedVideo();
+            Post(new { kind = "state", state });
+        });
+        link.StatusChanged += newStatus => Dispatcher.InvokeAsync(() =>
         {
-            Background = Pill,
-            CornerRadius = new CornerRadius(20),
-            Padding = new Thickness(16, 8, 18, 8),
-            Margin = new Thickness(24),
-            HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Top,
-            Child = badgeRow,
-            Visibility = Visibility.Collapsed,
-        };
+            status = newStatus;
+            PostStatus();
+        });
+        link.VideoReceived += OnVideo;
 
-        countdownNumber.Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 24, ShadowDepth = 0, Opacity = 0.9 };
-        countdownCaption.Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 14, ShadowDepth = 0, Opacity = 0.9 };
-        countdownNumber.Margin = new Thickness(0, -40, 0, -30);
-        countdownPanel = Stack(countdownNumber, countdownCaption);
-        countdownPanel.HorizontalAlignment = HorizontalAlignment.Center;
-        countdownPanel.VerticalAlignment = VerticalAlignment.Center;
-        countdownPanel.Visibility = Visibility.Collapsed;
-        countdownPanel.IsHitTestVisible = false;
-
-        hint = new Border
-        {
-            Background = Pill,
-            CornerRadius = new CornerRadius(16),
-            Padding = new Thickness(16, 7, 16, 8),
-            Margin = new Thickness(0, 0, 0, 28),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Bottom,
-            Child = Text(14, FontWeights.SemiBold, Brushes.White, "Double-click or press F11 for full screen"),
-            IsHitTestVisible = false,
-        };
-
-        var grid = new Grid();
-        grid.Children.Add(picture);
-        grid.Children.Add(messagePanel);
-        grid.Children.Add(recordingBadge);
-        grid.Children.Add(countdownPanel);
-        grid.Children.Add(hint);
-        Content = grid;
-
-        ticker = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
-        ticker.Tick += (_, _) => UpdateRecordingTime();
-        cursorTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
-        cursorTimer.Tick += (_, _) =>
-        {
-            cursorTimer.Stop();
-            if (IsFullScreen) Cursor = Cursors.None;
-        };
-
-        ShowState(LinkState.NoPhone);
-        FadeHint(after: 6);
-
-        decoder.Decoded += OnDecoded;
-        link.StateChanged += newState => Dispatcher.InvokeAsync(() => ShowState(newState));
-        link.StatusChanged += status => Dispatcher.InvokeAsync(() => ShowStatus(status));
-        Loaded += (_, _) =>
-        {
-            decoder.Start();
-            link.Start();
-        };
-        Closed += (_, _) => link.Stop();
         SourceInitialized += (_, _) =>
         {
             // A dark title bar, so the window frame doesn't glare around the picture.
-            var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
             int dark = 1;
-            DwmSetWindowAttribute(handle, 20, ref dark, sizeof(int));
+            DwmSetWindowAttribute(new WindowInteropHelper(this).Handle, 20, ref dark, sizeof(int));
         };
-        KeyDown += OnKey;
-        MouseDoubleClick += (_, e) =>
-        {
-            if (e.ChangedButton == MouseButton.Left) ToggleFullScreen();
-        };
-        MouseMove += (_, _) => ShowCursor();
+        Loaded += async (_, _) => await StartPage();
+        Closed += (_, _) => link.Stop();
     }
 
     bool IsFullScreen => WindowStyle == WindowStyle.None;
 
-    void OnKey(object sender, KeyEventArgs e)
+    async Task StartPage()
     {
-        switch (e.Key)
+        try
         {
-            case Key.F11:
-            case Key.F when Keyboard.Modifiers == ModifierKeys.None:
-                ToggleFullScreen();
-                e.Handled = true;
+            var data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NightCamViewer");
+            environment = await CoreWebView2Environment.CreateAsync(null, data);
+            await web.EnsureCoreWebView2Async(environment);
+        }
+        catch (Exception error)
+        {
+            Content = new TextBlock
+            {
+                Text = "NightCam Viewer needs the Microsoft Edge WebView2 Runtime, which comes with Windows 11.\n\n" + error.Message,
+                Foreground = Brushes.White,
+                FontSize = 18,
+                TextWrapping = TextWrapping.Wrap,
+                TextAlignment = TextAlignment.Center,
+                Margin = new Thickness(40),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            return;
+        }
+
+        var core = web.CoreWebView2;
+        var settings = core.Settings;
+        settings.AreDefaultContextMenusEnabled = false;
+        settings.AreBrowserAcceleratorKeysEnabled = false;
+        settings.IsStatusBarEnabled = false;
+        settings.IsZoomControlEnabled = false;
+        settings.IsPinchZoomEnabled = false;
+        settings.IsSwipeNavigationEnabled = false;
+        settings.IsPasswordAutosaveEnabled = false;
+        settings.IsGeneralAutofillEnabled = false;
+        settings.AreHostObjectsAllowed = false;
+        settings.IsReputationCheckingRequired = false;
+#if !DEBUG
+        settings.AreDevToolsEnabled = false;
+#endif
+        // The page comes from memory, and it can't go anywhere else.
+        core.AddWebResourceRequestedFilter(Page.Origin + "*", CoreWebView2WebResourceContext.All);
+        core.WebResourceRequested += (_, e) =>
+        {
+            var html = new MemoryStream(Encoding.UTF8.GetBytes(Page.Html));
+            e.Response = environment!.CreateWebResourceResponse(html, 200, "OK", "Content-Type: text/html; charset=utf-8");
+        };
+        core.NavigationStarting += (_, e) =>
+        {
+            if (!e.Uri.StartsWith(Page.Origin, StringComparison.OrdinalIgnoreCase)) e.Cancel = true;
+        };
+        core.NewWindowRequested += (_, e) => e.Handled = true;
+        core.WebMessageReceived += OnPageMessage;
+        core.Navigate(Page.Origin);
+    }
+
+    void OnPageMessage(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
+    {
+        string? kind = null;
+        try
+        {
+            using var message = JsonDocument.Parse(e.WebMessageAsJson);
+            if (message.RootElement.TryGetProperty("kind", out var value)) kind = value.GetString();
+        }
+        catch (JsonException)
+        {
+            return;
+        }
+        switch (kind)
+        {
+            case "ready":
+                bool first = !pageReady;
+                pageReady = true;
+                Post(new { kind = "state", state });
+                PostStatus();
+                if (first) link.Start();
                 break;
-            case Key.Escape when IsFullScreen:
-                ToggleFullScreen();
-                e.Handled = true;
+            case "log":
+#if DEBUG
+                using (var message = JsonDocument.Parse(e.WebMessageAsJson))
+                {
+                    File.AppendAllText(Path.Combine(Path.GetTempPath(), "nightcam_viewer.log"),
+                                       message.RootElement.GetProperty("text").GetString() + Environment.NewLine);
+                }
+#endif
                 break;
-            case Key.T when Keyboard.Modifiers == ModifierKeys.None:
+            case "fullscreen":
+                ToggleFullScreen();
+                break;
+            case "leave":
+                if (IsFullScreen) ToggleFullScreen();
+                break;
+            case "topmost":
                 Topmost = !Topmost;
-                ShowHint(Topmost ? "Always on top: on (T to turn off)" : "Always on top: off");
-                e.Handled = true;
+                Post(new { kind = "hint", text = Topmost ? "Always on top: on (T to turn off)" : "Always on top: off" });
                 break;
         }
     }
@@ -182,7 +169,6 @@ sealed class ViewerWindow : Window
             ResizeMode = ResizeMode.CanResize;
             WindowState = WindowState.Normal;
             WindowState = stateBeforeFullScreen;
-            ShowCursor();
         }
         else
         {
@@ -191,156 +177,80 @@ sealed class ViewerWindow : Window
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.NoResize;
             WindowState = WindowState.Maximized;
-            ShowCursor();
+        }
+        Post(new { kind = "fullscreen", on = IsFullScreen });
+    }
+
+    void PostStatus() => Post(new
+    {
+        kind = "status",
+        recording = status.Recording,
+        countdown = status.Countdown,
+        caption = status.Caption,
+        alert = status.Alert,
+    });
+
+    void Post(object message)
+    {
+        if (!pageReady) return;
+        web.CoreWebView2?.PostWebMessageAsJson(JsonSerializer.Serialize(message));
+    }
+
+    // Runs on the link's thread. Frames are handed to the page on the window's thread in arrival order.
+    void OnVideo(VideoChunk chunk)
+    {
+        if (chunks.Count > 20) Dispatcher.InvokeAsync(DropQueuedVideo, DispatcherPriority.Send);
+        chunks.Enqueue(chunk);
+        if (Interlocked.Exchange(ref pumpQueued, 1) == 0)
+        {
+            Dispatcher.InvokeAsync(Pump, DispatcherPriority.Send);
         }
     }
 
-    void ShowCursor()
+    void Pump()
     {
-        if (Cursor == Cursors.None) Cursor = null;
-        cursorTimer.Stop();
-        if (IsFullScreen) cursorTimer.Start();
-    }
-
-    void ShowHint(string message)
-    {
-        hint.Child = Text(14, FontWeights.SemiBold, Brushes.White, message);
-        FadeHint(after: 2.5);
-    }
-
-    void FadeHint(double after)
-    {
-        hint.BeginAnimation(OpacityProperty, null);
-        hint.Opacity = 1;
-        var fade = new DoubleAnimation(1, 0, TimeSpan.FromSeconds(0.6)) { BeginTime = TimeSpan.FromSeconds(after) };
-        hint.BeginAnimation(OpacityProperty, fade);
-    }
-
-    void ShowState(LinkState newState)
-    {
-        state = newState;
-        if (newState == LinkState.Connected)
+        Volatile.Write(ref pumpQueued, 0);
+        while (chunks.TryDequeue(out var chunk))
         {
-            messagePanel.Visibility = bitmap is null ? Visibility.Visible : Visibility.Collapsed;
-            messageTitle.Text = "Connected";
-            messageDetail.Text = "Waiting for the camera…";
-            picture.Opacity = 1;
-            return;
-        }
-        messagePanel.Visibility = Visibility.Visible;
-        picture.Opacity = 0.35;
-        (messageTitle.Text, messageDetail.Text) = newState switch
-        {
-            LinkState.NoService => ("Apple's USB service isn't running",
-                "Install Apple Devices from the Microsoft Store (or iTunes), then reopen NightCam Viewer."),
-            LinkState.NoPhone => ("Plug in your iPhone",
-                "Connect it to this computer with a cable. Unlock it and tap Trust if it asks."),
-            _ => ("Open NightCam on your iPhone",
-                "Keep it on screen. The picture appears here as soon as the camera starts."),
-        };
-    }
-
-    void ShowStatus(PhoneStatus status)
-    {
-        if (status.Recording && !recordingClock.IsRunning) recordingClock.Restart();
-        if (!status.Recording) recordingClock.Reset();
-        recordingBadge.Visibility = status.Recording ? Visibility.Visible : Visibility.Collapsed;
-        UpdateRecordingTime();
-        if (status.Recording) ticker.Start(); else ticker.Stop();
-
-        if (status.Countdown is int seconds)
-        {
-            countdownNumber.Text = seconds.ToString();
-            countdownNumber.Visibility = Visibility.Visible;
-        }
-        else
-        {
-            countdownNumber.Visibility = Visibility.Collapsed;
-        }
-        countdownCaption.Text = status.Caption ?? "";
-        var color = status.Alert ? Red : status.Caption == "Recording starts" ? Gold : Brushes.White;
-        countdownNumber.Foreground = color;
-        countdownCaption.Foreground = color;
-        countdownPanel.Visibility = status.Countdown is not null || status.Caption is not null
-            ? Visibility.Visible : Visibility.Collapsed;
-    }
-
-    void UpdateRecordingTime()
-    {
-        var elapsed = recordingClock.Elapsed;
-        recordingTime.Text = elapsed.TotalHours >= 1
-            ? $"REC  {(int)elapsed.TotalHours}:{elapsed.Minutes:00}:{elapsed.Seconds:00}"
-            : $"REC  {elapsed.Minutes:00}:{elapsed.Seconds:00}";
-    }
-
-    // Runs on the decoding thread. Only the newest frame is drawn.
-    void OnDecoded(DecodedFrame frame)
-    {
-        var skipped = Interlocked.Exchange(ref latest, frame);
-        if (skipped is not null) ArrayPool<byte>.Shared.Return(skipped.Pixels);
-        if (Interlocked.Exchange(ref drawQueued, 1) == 0)
-        {
-            Dispatcher.InvokeAsync(Draw, DispatcherPriority.Render);
-        }
-    }
-
-    void Draw()
-    {
-        Volatile.Write(ref drawQueued, 0);
-        var frame = Interlocked.Exchange(ref latest, null);
-        if (frame is null) return;
-        try
-        {
-            if (bitmap is null || bitmap.PixelWidth != frame.Width || bitmap.PixelHeight != frame.Height)
+            try
             {
-                bitmap = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Bgr32, null);
-                picture.Source = bitmap;
+                if (skipToKey && !chunk.Key) continue;
+                skipToKey = false;
+                Deliver(chunk);
             }
-            bitmap.WritePixels(new Int32Rect(0, 0, frame.Width, frame.Height), frame.Pixels, frame.Stride, 0);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(frame.Pixels);
-        }
-        if (state == LinkState.Connected)
-        {
-            messagePanel.Visibility = Visibility.Collapsed;
-            picture.Opacity = 1;
+            catch (Exception error)
+            {
+                DebugLog("deliver failed: " + error);
+                skipToKey = true;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(chunk.Buffer);
+            }
         }
     }
 
-    static TextBlock Text(double size, FontWeight weight, Brush color, string text = "") => new()
+    void Deliver(VideoChunk chunk)
     {
-        Text = text,
-        FontSize = size,
-        FontWeight = weight,
-        Foreground = color,
-        FontFamily = new FontFamily("Segoe UI Variable Display, Segoe UI"),
-        TextAlignment = TextAlignment.Center,
-        TextWrapping = TextWrapping.Wrap,
-        HorizontalAlignment = HorizontalAlignment.Center,
-        MaxWidth = 620,
-    };
-
-    static TextBlock Spaced(TextBlock block, double top)
-    {
-        block.Margin = new Thickness(0, top, 0, 0);
-        return block;
+        var core = web.CoreWebView2;
+        if (!pageReady || core is null || environment is null) return;
+        using var shared = environment.CreateSharedBuffer((ulong)chunk.Length);
+        Marshal.Copy(chunk.Buffer, chunk.Offset, shared.Buffer, chunk.Length);
+        string meta = $"{{\"length\":{chunk.Length},\"key\":{(chunk.Key ? "true" : "false")},\"turned\":{(chunk.Turned ? "true" : "false")},\"timestamp\":{chunk.Timestamp}}}";
+        core.PostSharedBufferToScript(shared, CoreWebView2SharedBufferAccess.ReadOnly, meta);
     }
 
-    static StackPanel Stack(params UIElement[] children)
+    // After a gap, the decoder can only pick up again at a keyframe. Runs on the window's thread.
+    void DropQueuedVideo()
     {
-        var panel = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
-        foreach (var child in children) panel.Children.Add(child);
-        return panel;
+        skipToKey = true;
+        while (chunks.TryDequeue(out var chunk)) ArrayPool<byte>.Shared.Return(chunk.Buffer);
     }
+
+    [System.Diagnostics.Conditional("DEBUG")]
+    static void DebugLog(string text) =>
+        File.AppendAllText(Path.Combine(Path.GetTempPath(), "nightcam_viewer.log"), text + Environment.NewLine);
 
     [DllImport("dwmapi.dll")]
     static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
-
-    static Brush Frozen(SolidColorBrush brush)
-    {
-        brush.Freeze();
-        return brush;
-    }
 }

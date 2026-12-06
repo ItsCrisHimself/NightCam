@@ -11,6 +11,7 @@ enum LinkState
     NoService,
     NoPhone,
     NoApp,
+    OldApp,
     Connected,
 }
 
@@ -39,14 +40,20 @@ sealed record PhoneStatus(bool Recording, int? Countdown, string? Caption, bool 
     }
 }
 
+/// One H.264 frame in Annex B form. `Buffer` comes from the shared pool; whoever takes the chunk returns it.
+sealed record VideoChunk(byte[] Buffer, int Offset, int Length, bool Key, bool Turned, long Timestamp);
+
 /// Finds the phone on the cable, connects to NightCam on it, and keeps reconnecting.
-sealed class PhoneLink(FrameDecoder decoder)
+sealed class PhoneLink
 {
     public const ushort Port = 52810;
-    const int MaxMessage = 32 * 1024 * 1024;
+    const int Protocol = 2;
+    const int MaxMessage = 64 * 1024 * 1024;
 
     public event Action<LinkState>? StateChanged;
     public event Action<PhoneStatus>? StatusChanged;
+    /// Called on the link's own thread.
+    public event Action<VideoChunk>? VideoReceived;
 
     volatile bool running;
     TcpClient? current;
@@ -86,7 +93,7 @@ sealed class PhoneLink(FrameDecoder decoder)
                 {
                     using var client = Usbmux.Connect(device, Port);
                     if (client is null) continue;
-                    Receive(client);
+                    state = Receive(client);
                     break;
                 }
             }
@@ -102,15 +109,16 @@ sealed class PhoneLink(FrameDecoder decoder)
             if (!running) break;
             StatusChanged?.Invoke(PhoneStatus.Idle);
             Report(state);
-            Thread.Sleep(state == LinkState.NoService ? 2000 : 600);
+            Thread.Sleep(state is LinkState.NoService or LinkState.OldApp ? 2500 : 600);
         }
     }
 
-    void Receive(TcpClient client)
+    /// Reads from NightCam until the connection ends. Returns what to show afterwards.
+    LinkState Receive(TcpClient client)
     {
         current = client;
         client.ReceiveTimeout = 0;
-        client.ReceiveBufferSize = 4 * 1024 * 1024;
+        client.ReceiveBufferSize = 8 * 1024 * 1024;
         var stream = client.GetStream();
         var header = new byte[5];
         bool greeted = false;
@@ -120,41 +128,56 @@ sealed class PhoneLink(FrameDecoder decoder)
             {
                 stream.ReadExactly(header);
                 byte type = header[0];
-                int length = (int)Math.Min(BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(1)), int.MaxValue);
-                if (length > MaxMessage) throw new IOException("Message too large.");
-                var payload = ArrayPool<byte>.Shared.Rent(Math.Max(length, 1));
+                uint size = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(1));
+                if (size > MaxMessage) throw new IOException("Message too large.");
+                int length = (int)size;
+                var payload = ArrayPool<byte>.Shared.Rent(Math.Max(length, 16));
+                bool handedOff = false;
                 try
                 {
                     stream.ReadExactly(payload, 0, length);
+                    switch (type)
+                    {
+                        case 0:
+                            if (HelloProtocol(payload.AsMemory(0, length)) < Protocol) return LinkState.OldApp;
+                            greeted = true;
+                            Report(LinkState.Connected);
+                            break;
+                        case 2:
+                            StatusChanged?.Invoke(PhoneStatus.Parse(payload.AsMemory(0, length)));
+                            break;
+                        case 3 when greeted && length > 9 && VideoReceived is { } handler:
+                            bool key = (payload[0] & 1) != 0;
+                            bool turned = (payload[0] & 2) != 0;
+                            long timestamp = (long)Math.Min(BinaryPrimitives.ReadUInt64BigEndian(payload.AsSpan(1, 8)), long.MaxValue);
+                            handedOff = true;
+                            handler(new VideoChunk(payload, 9, length - 9, key, turned, timestamp));
+                            break;
+                    }
                 }
-                catch
+                finally
                 {
-                    ArrayPool<byte>.Shared.Return(payload);
-                    throw;
-                }
-                switch (type)
-                {
-                    case 0:
-                        greeted = true;
-                        ArrayPool<byte>.Shared.Return(payload);
-                        Report(LinkState.Connected);
-                        break;
-                    case 1 when greeted:
-                        decoder.Submit(payload, length);
-                        break;
-                    case 2:
-                        StatusChanged?.Invoke(PhoneStatus.Parse(payload.AsMemory(0, length)));
-                        ArrayPool<byte>.Shared.Return(payload);
-                        break;
-                    default:
-                        ArrayPool<byte>.Shared.Return(payload);
-                        break;
+                    if (!handedOff) ArrayPool<byte>.Shared.Return(payload);
                 }
             }
+            return LinkState.NoApp;
         }
         finally
         {
             current = null;
+        }
+    }
+
+    static int HelloProtocol(ReadOnlyMemory<byte> json)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            return document.RootElement.TryGetProperty("protocol", out var value) && value.TryGetInt32(out var number) ? number : 1;
+        }
+        catch (JsonException)
+        {
+            return 0;
         }
     }
 

@@ -43,6 +43,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var foreground = true
     private var waitingForCameraPermission = false
     private var wantsFront = false
+    /// Video runs at 4K instead of 1080p, for the recording and NightCam Viewer.
+    private var fullResolution = false
     private var backLens = CameraLens.wide
     private var rawZoomAt1x: CGFloat = 1
     private var frameSize: CGSize = .zero
@@ -173,6 +175,20 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             do { try configure() }
             catch {
                 wantsFront.toggle()
+                recoverConfiguration(after: error)
+            }
+        }
+    }
+
+    /// Switches Video between 1080p and 4K. The camera restarts at the new size, which removes placed clones.
+    func setFullResolution(_ on: Bool) {
+        queue.async { [self] in
+            guard on != fullResolution else { return }
+            fullResolution = on
+            guard mode == .video, activity == .ready else { return }
+            do { try configure() }
+            catch {
+                fullResolution = !on
                 recoverConfiguration(after: error)
             }
         }
@@ -730,7 +746,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         let preferredPreset: AVCaptureSession.Preset
         switch mode {
         case .photo: preferredPreset = .photo
-        case .video: preferredPreset = .hd1920x1080
+        case .video: preferredPreset = fullResolution ? .hd4K3840x2160 : .hd1920x1080
         case .longExposure: preferredPreset = .hd4K3840x2160
         case .lidar: preferredPreset = .inputPriority
         }
