@@ -91,10 +91,15 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private lazy var drawContext = metalDevice.map { CIContext(mtlDevice: $0, options: [.cacheIntermediates: false]) }
         ?? CIContext(options: [.cacheIntermediates: false])
     private var drawPool: (pool: CVPixelBufferPool, size: CGSize)?
-    private var drawnFrame: DrawnFrame?
-    /// Set if a shared frame ever stalls. Frames are then drawn the old way for the rest of the session, so the
-    /// camera can never get stuck waiting.
-    private var sharingStalled = false
+    private var analysisPool: (pool: CVPixelBufferPool, size: CGSize)?
+    /// Frames drawn at once. More than this and new frames are skipped instead of waited for.
+    private static let maxDraws = 2
+    /// Guards the two below, which the draw queue also touches.
+    private let drawLock = NSLock()
+    private var drawsInFlight = 0
+    private var drawGeneration = 0
+    /// Whether the last frame went through the draw queue. Camera queue only.
+    private var publishedShared = false
     private var cloneSettings = CloneSettings()
     private var cloneCountdown: DispatchSourceTimer?
     private var cloneCapturing = false
@@ -163,7 +168,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 if activity.isExposing { endExposure(save: false) }
                 stopClonePrompts()
                 if session.isRunning { session.stopRunning() }
-                drawnFrame = nil
+                discardDrawnFrames()
                 frames.store(nil)
                 liveMatte = nil
                 resetDepthReading()
@@ -435,20 +440,24 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
         // Sideways, the waist follows your hips and keeps the size it had on your body.
         let body = turn.isSideways ? reshape.turnedSideways(for: source.extent.size) : reshape
+        let following = mode.supportsReshape && body.isFollowingHips
+        let cloning = mode == .video && (cloneCapturing || !clonePlayers.isEmpty)
+        let retouching = mode.supportsReshape && retouch.isOn && Retouch.isAvailable
+        // Finding you, your hips and your face uses a smaller copy of a 4K frame.
+        let analyzes = following || cloning || retouching || look.needsPersonMatte
+        let analysis = analyzes ? analysisPixels(source, pixels: pixels) : pixels
         var hips: HipFollower.Update?
-        if mode.supportsReshape, body.isFollowingHips {
-            hips = hipFollower.update(pixels, aspect: Double(source.extent.height / source.extent.width),
+        if following {
+            hips = hipFollower.update(analysis, aspect: Double(source.extent.height / source.extent.width),
                                       preferred: CGPoint(x: body.manual.center.x, y: body.manual.center.y + 0.035))
         }
         let shaped = mode.supportsReshape && body.strength > 0 ? reshapeManually(source, hips: hips, settings: body) : source
-        let cloning = mode == .video && (cloneCapturing || !clonePlayers.isEmpty)
-        let retouching = mode.supportsReshape && retouch.isOn && Retouch.isAvailable
-        let matte = personMatte(for: look, image: shaped, pixels: shaped === source ? pixels : nil,
+        let matte = personMatte(for: look, image: shaped, pixels: shaped === source ? analysis : nil,
                                 required: cloning || retouching)
         // Clear skin and body hair come before the clone and the filter, so both of you get them under any filter.
         let retouched = retouching
             ? Retouch.apply(retouch, to: shaped, matte: matte,
-                            faces: faceFinder.faces(in: pixels, extent: shaped.extent, at: ProcessInfo.processInfo.systemUptime))
+                            faces: faceFinder.faces(in: analysis, extent: shaped.extent, at: ProcessInfo.processInfo.systemUptime))
             : shaped
         // The clone is stored with its body edits but before the filter, so the filter is applied once to
         // both of you together.
@@ -631,55 +640,100 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     /// `image` is upright and is what gets recorded. The preview turns it to suit the screen.
     ///
-    /// While recording or streaming to a computer, the frame is drawn once, off the camera queue, and that one
-    /// picture goes to the preview, the recording and the stream, a frame later. Before, each of them drew the
-    /// whole filter again, which held 4K to about 15 fps.
+    /// While recording or streaming to a computer, the frame is drawn once on the draw queue and that one
+    /// picture goes to the preview, the recording and the stream. The camera queue never waits for drawing:
+    /// if two frames are still being drawn, the new one is skipped, so zoom, buttons and settings stay
+    /// instant even when 4K drawing can't keep up.
     private func publishFrame(_ image: CIImage, timestamp: CMTime, turn: DeviceTurn = .portrait) {
-        let shared = !sharingStalled && (recording != nil || activity == .startingVideo || pcLink.isConnected)
-        if shared, let pixels = drawBuffer(for: image.extent) {
-            let done = DispatchGroup()
-            done.enter()
-            let renderer = drawContext
-            let bounds = image.extent
-            drawQueue.async {
-                renderer.render(image, to: pixels, bounds: bounds, colorSpace: CaptureMedia.colorSpace)
-                done.leave()
+        guard recording != nil || activity == .startingVideo || pcLink.isConnected else {
+            if publishedShared {
+                publishedShared = false
+                discardDrawnFrames()
             }
-            let previous = drawnFrame
-            drawnFrame = DrawnFrame(pixels: pixels, done: done, timestamp: timestamp, turn: turn)
-            if let previous = previous { deliver(previous) }
+            frames.store(image, turn: turn)
             return
         }
-        flushDrawnFrame()
-        frames.store(image, turn: turn)
-        pcLink.offer(image)
-        record(at: timestamp, size: image.extent.size) { recorder in
-            try recorder.appendVideo(image, at: timestamp, context: context)
+        publishedShared = true
+        drawLock.lock()
+        let busy = drawsInFlight >= Self.maxDraws
+        if !busy { drawsInFlight += 1 }
+        let generation = drawGeneration
+        drawLock.unlock()
+        guard !busy else { return }
+        guard let pixels = drawBuffer(for: image.extent) else {
+            finishedDraw()
+            return
+        }
+        let renderer = drawContext
+        let bounds = image.extent
+        drawQueue.async { [weak self] in
+            renderer.render(image, to: pixels, bounds: bounds, colorSpace: CaptureMedia.colorSpace)
+            self?.drawn(pixels, timestamp: timestamp, turn: turn, generation: generation)
         }
     }
 
-    private func deliver(_ frame: DrawnFrame) {
-        // Never hold the camera for long. A first draw of a new filter can take a moment; anything past this
-        // drops the frame and goes back to drawing frames the old way.
-        guard frame.done.wait(timeout: .now() + 1.5) == .success else {
-            sharingStalled = true
-            drawnFrame = nil
-            Diagnostics.step("shared frame drawing stalled; drawing frames separately")
+    /// Runs on the draw queue. The preview and the stream take the frame right away; the recording takes it
+    /// on the camera queue, in order.
+    private func drawn(_ pixels: CVPixelBuffer, timestamp: CMTime, turn: DeviceTurn, generation: Int) {
+        drawLock.lock()
+        drawsInFlight = max(0, drawsInFlight - 1)
+        guard generation == drawGeneration else {
+            drawLock.unlock()
             return
         }
-        frames.store(CIImage(cvPixelBuffer: frame.pixels, options: [.colorSpace: CaptureMedia.colorSpace]), turn: frame.turn)
-        pcLink.offer(frame.pixels)
-        let size = CGSize(width: CVPixelBufferGetWidth(frame.pixels), height: CVPixelBufferGetHeight(frame.pixels))
-        record(at: frame.timestamp, size: size) { recorder in
-            try recorder.appendVideo(frame.pixels, at: frame.timestamp, context: context)
+        frames.store(CIImage(cvPixelBuffer: pixels, options: [.colorSpace: CaptureMedia.colorSpace]), turn: turn)
+        drawLock.unlock()
+        pcLink.offer(pixels)
+        queue.async { [self] in
+            let size = CGSize(width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels))
+            record(at: timestamp, size: size) { recorder in
+                try recorder.appendVideo(pixels, at: timestamp, context: context)
+            }
         }
     }
 
-    /// Passes on the frame still being drawn, if any.
-    private func flushDrawnFrame() {
-        guard let frame = drawnFrame else { return }
-        drawnFrame = nil
-        deliver(frame)
+    private func finishedDraw() {
+        drawLock.lock()
+        drawsInFlight = max(0, drawsInFlight - 1)
+        drawLock.unlock()
+    }
+
+    /// Frames still being drawn won't be shown, for when the camera stops or changes.
+    private func discardDrawnFrames() {
+        drawLock.lock()
+        drawGeneration += 1
+        drawLock.unlock()
+    }
+
+    /// A smaller copy of a 4K frame for finding you, your hips and your face. Vision looks at a few hundred
+    /// pixels anyway, so this only saves time.
+    private func analysisPixels(_ image: CIImage, pixels: CVPixelBuffer) -> CVPixelBuffer {
+        let extent = image.extent
+        let longSide = max(extent.width, extent.height)
+        guard longSide > 2000 else { return pixels }
+        let size = CGSize(width: (extent.width * 1280 / longSide).rounded(), height: (extent.height * 1280 / longSide).rounded())
+        if analysisPool?.size != size {
+            analysisPool = nil
+            let attributes: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: Int(size.width),
+                kCVPixelBufferHeightKey as String: Int(size.height),
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+                kCVPixelBufferMetalCompatibilityKey as String: true
+            ]
+            var created: CVPixelBufferPool?
+            guard CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &created) == kCVReturnSuccess,
+                  let pool = created else { return pixels }
+            analysisPool = (pool, size)
+        }
+        var buffer: CVPixelBuffer?
+        guard let pool = analysisPool?.pool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess,
+              let small = buffer else { return pixels }
+        let fitted = image.transformed(by: CGAffineTransform(a: size.width / extent.width, b: 0, c: 0, d: size.height / extent.height,
+                                                             tx: -extent.minX * size.width / extent.width,
+                                                             ty: -extent.minY * size.height / extent.height))
+        context.render(fitted, to: small, bounds: CGRect(origin: .zero, size: size), colorSpace: CaptureMedia.colorSpace)
+        return small
     }
 
     /// Starts the recording on its first frame, then adds each frame to it.
@@ -766,7 +820,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         clearClones()
         if session.isRunning { session.stopRunning() }
         input = nil
-        drawnFrame = nil
+        discardDrawnFrames()
         frames.store(nil)
         liveMatte = nil
         frameSize = .zero
@@ -1252,7 +1306,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         if activity == .startingVideo { cancelVideoStart() }
         if activity.isExposing { endExposure(save: false) }
         stopClonePrompts()
-        drawnFrame = nil
+        discardDrawnFrames()
         frames.store(nil)
         liveMatte = nil
         resetDepthReading()
@@ -1531,12 +1585,4 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private func emit(_ event: CameraEvent) {
         DispatchQueue.main.async { [weak self] in self?.onEvent?(event) }
     }
-}
-
-/// A finished frame being drawn on the draw queue, passed on when the next one arrives.
-private struct DrawnFrame {
-    let pixels: CVPixelBuffer
-    let done: DispatchGroup
-    let timestamp: CMTime
-    let turn: DeviceTurn
 }
