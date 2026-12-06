@@ -44,29 +44,25 @@ Cinematic grades, each aware of where you are in the frame:
 
 ## Waist & Belly
 
-In Photo or Video, tap **Adjust**, raise **Waist & Belly**, and drag the target onto your waist. **Manual** holds the area in place by default. In **Front / back**, align the sides of your waist with both yellow marks. In **Belly left** or **Belly right**, center your waist on the cross and line up your belly edge with the yellow mark. Use **Target width** and **Target height** to resize it. Anything inside the manual area can move, including a hand or the background. The guide appears in the viewfinder.
+In Photo or Video, tap **Adjust**, raise **Waist & Belly**, and drag the target onto your waist. In **Front / back**, align the sides of your waist with both yellow marks. In **Belly left** or **Belly right**, center your waist on the cross and line up your belly edge with the yellow mark. Use **Target width** and **Target height** to resize it. Anything inside the manual area can move, including a hand or the background. The guide appears in the viewfinder.
 
-Turn on **Follow hips** in **Manual** to move the target with your hips while using your chosen width, height, strength, and profile. **Front / back** is symmetric. Choose **Belly left** or **Belly right** if you want the effect concentrated toward that side of the preview. Drag the moving cross if you want to shift the target up, down, or sideways. The effect briefly holds its position and fades if your hips go out of view.
+**Follow hips** is on by default and moves the target with your hips while using your chosen width, height, strength, and profile. **Front / back** is symmetric. Choose **Belly left** or **Belly right** if you want the effect concentrated toward that side of the preview. Drag the moving cross if you want to shift the target up, down, or sideways. The effect briefly holds its position and fades if your hips go out of view. Turn **Follow hips** off to hold the area in place instead.
 
-Choose **Auto** in the same menu to follow the torso outline with on-device Apple Vision. Frame your shoulders and hips for Auto. Both modes apply to the live preview and saved media. Set strength to **Off** to turn the effect off.
-
-## Abs
-
-In Photo or Video, tap **Adjust** and raise **Abs** to shade a six-pack onto your stomach. While an Abs control is selected, a box appears: drag it onto your stomach and use **Abs width** and **Abs height** so it runs from just under your chest to your belt line. **Cut depth** sets how deep and sharp the separations look, and **Pack** chooses a 4-, 6-, or 8-pack. Turn on **Abs follow hips** to keep the abs on your stomach as you move; drag the box to shift it relative to your hips.
-
-Abs only darken and brighten your real skin, so your own color, texture, and lighting stay underneath. They're lit as if from above, so they look most natural facing the camera with overhead light. They're painted shading rather than real shape, so they're less convincing turned sideways. Abs work with Waist & Belly and with any filter, and they're saved in photos and videos.
+The effect applies to the live preview and saved media. Set strength to **Off** to turn it off.
 
 ## Clone
 
 In Video, stand the phone sideways on a tripod for a wide 16:9 picture. Tap the two-person button next to **Adjust**. After a countdown, NightCam records you for the **Clone length** you chose (15, 30, or 60 seconds) and cuts out just your body. Stand on one side of the frame and pose; it stops by itself. Then walk to the other side: your clone stays where it was recorded and moves the way you did, while you're live next to it. If you step in front of it, you stay in front.
 
-Press record when you're ready. Recording also counts down (**Clone delay**: 5, 10, or 15 seconds) so you can walk into place, and the clone starts from its beginning when recording starts. It plays once, so the saved video never jumps back; if you keep recording past its length, it holds its last pose. Before you record, the preview loops the clone, blending its end into its start. It loops most smoothly if you finish the clone in the pose you started with.
+You can place up to three clones. Tap the two-person button again and choose **Add clone**, then stand in a free spot and move: the clones you already placed start over and play while you record, so you can react to them. Only what you record with **Add clone** becomes a clone; when you stand in the frame otherwise, you're just live. Keep clones apart, since overlapping clones don't look right. A newer clone stands in front of an older one.
 
-The waist and abs edits on your clone are kept from when you recorded it, and on the live you they follow your hips. Any filter is applied once to the whole picture, so you and your clone match. Don't touch the phone or change the lens between recording the clone and recording the video, and keep the lighting the same. Tap the two-person button again to record a new clone or remove it. The shutter cancels a countdown.
+Press record when you're ready. Recording also counts down (**Clone delay**: 5, 10, or 15 seconds) so you can walk into place, and every clone starts from its beginning when recording starts, in step with each other. Each plays once, so the saved video never jumps back; if you keep recording past its length, it holds its last pose. Before you record, the preview loops each clone, blending its end into its start. It loops most smoothly if you finish the clone in the pose you started with.
+
+The waist edit on each clone is kept from when you recorded it, and on the live you they follow your hips. Any filter is applied once to the whole picture, so you and your clones match. Don't touch the phone or change the lens between recording the clones and recording the video, and keep the lighting the same. The two-person button shows how many clones are placed; tap it to add one, remove the last one, or remove them all. The shutter cancels a countdown, and an unfinished clone is dropped while the others stay.
 
 ## Sideways and remote shutter
 
-Turn the phone sideways and the whole app turns with it, even with rotation lock on, so screen mirroring to a TV shows a wide picture. Photos, videos, LiDAR, and long exposures are saved landscape. While sideways, the waist and abs follow your hips and their guides are hidden. Keep the phone still while recording; the picture keeps the way it started.
+Turn the phone sideways and the whole app turns with it, even with rotation lock on, so screen mirroring to a TV shows a wide picture. Photos, videos, LiDAR, and long exposures are saved landscape. While sideways, the waist follows your hips and its guide is hidden. Keep the phone still while recording; the picture keeps the way it started.
 
 The volume buttons and a Bluetooth selfie remote work as the shutter, like in the Camera app: press to take a photo, start a recording, or stop it. This needs iOS 17.2 or later.
 

@@ -63,11 +63,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var look = CameraLook()
     private var liveMatte: PersonMatte?
     private var reshape = TorsoReshapeSettings()
-    private lazy var torsoTracker = TorsoTracker(captureQueue: queue)
     private lazy var hipFollower = HipFollower(captureQueue: queue)
     private var followedWaist: CGPoint?
-    private var absSettings = AbsSettings()
-    private var followedAbs: CGPoint?
     private var torsoTracking = TorsoTrackingStatus.off {
         didSet { if torsoTracking != oldValue { emit(.torsoTracking(torsoTracking)) } }
     }
@@ -82,7 +79,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var cloneCapturing = false
     private var cloneCaptureStart: Double?
     private var cloneWriter: CloneWriter?
-    private var clonePlayer: ClonePlayer?
+    /// Placed clones, oldest first. Newer clones stand in front of older ones.
+    private var clonePlayers = [ClonePlayer]()
     private var cloneGeneration = 0
     private var cloneStatus = CloneStatus.none {
         didSet { if cloneStatus != oldValue { emit(.clone(cloneStatus)) } }
@@ -197,7 +195,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             let previous = backLens
             backLens = lens
             // A different lens moves the picture, so a placed clone would no longer line up.
-            if previous != lens { clearClone() }
+            if previous != lens { clearClones() }
             if input?.device.isVirtualDevice == true || previous == lens {
                 resetTorsoTracking()
                 applyLens(lens)
@@ -239,24 +237,11 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     func setReshape(_ settings: TorsoReshapeSettings) {
         queue.async { [self] in
-            let wasTracking = reshape.isTracking
             let wasFollowing = reshape.isFollowingHips
-            let changedMode = reshape.mode != settings.mode
             reshape = settings
-            if changedMode || wasTracking != settings.isTracking || wasFollowing != settings.isFollowingHips
-                || settings.strength == 0 && torsoTracking == .unavailable {
+            if wasFollowing != settings.isFollowingHips || settings.strength == 0 && torsoTracking == .unavailable {
                 resetTorsoTracking()
             }
-        }
-    }
-
-    func setAbs(_ settings: AbsSettings) {
-        queue.async { [self] in
-            let wasFollowing = absSettings.isFollowingHips
-            absSettings = settings
-            guard wasFollowing != settings.isFollowingHips else { return }
-            setFollowedAbs(nil)
-            if !reshape.isFollowingHips { hipFollower.reset() }
         }
     }
 
@@ -268,21 +253,24 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         queue.async { [self] in cloneSettings = settings }
     }
 
-    /// Counts down, then records you for the clone's length. Starting again replaces the old clone.
+    /// Counts down, then records you for the clone's length. Clones already placed stay and play along.
     func startClone() {
         queue.async { [self] in
             guard mode == .video, activity == .ready, foreground, session.isRunning,
-                  cloneCountdown == nil, !cloneCapturing else { return }
+                  cloneCountdown == nil, !cloneCapturing, cloneStatus != .saving,
+                  clonePlayers.count < CloneSettings.maxClones else { return }
             guard CloneKernels.isAvailable else { report(CameraFailure.cloneFailed); return }
-            clearClone()
-            Diagnostics.step("counting down to record a clone")
+            Diagnostics.step("counting down to record clone \(clonePlayers.count + 1)")
             runCloneCountdown(cloneSettings.delay, status: CloneStatus.countdown) { [weak self] in
                 guard let self = self else { return }
                 guard self.mode == .video, self.activity == .ready, self.foreground, self.session.isRunning else {
-                    self.cloneStatus = .none
+                    self.cloneStatus = self.idleCloneStatus
                     return
                 }
                 Diagnostics.step("recording a clone")
+                // The placed clones start over with you, so whatever you do with them lines up again when
+                // a recording starts them all together.
+                self.clonePlayers.forEach { $0.restart(once: true) }
                 self.cloneCapturing = true
                 self.cloneCaptureStart = nil
                 self.cloneStatus = .capturing(self.cloneSettings.length)
@@ -290,8 +278,17 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
     }
 
-    func removeClone() {
-        queue.async { [self] in clearClone() }
+    func removeLastClone() {
+        queue.async { [self] in
+            dropCloneCapture()
+            if let last = clonePlayers.popLast() { try? FileManager.default.removeItem(at: last.clip.url) }
+            loopClones()
+            cloneStatus = idleCloneStatus
+        }
+    }
+
+    func removeAllClones() {
+        queue.async { [self] in clearClones() }
     }
 
     func setExposureSettings(_ settings: LongExposureSettings) {
@@ -339,11 +336,11 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 CaptureMedia.authorize { [weak self] allowed in
                     self?.queue.async { [weak self] in self?.takePhoto(authorized: allowed) }
                 }
-            case .video where clonePlayer != nil:
-                // With a clone placed, recording counts down first so you can walk into place.
+            case .video where !clonePlayers.isEmpty:
+                // With clones placed, recording counts down first so you can walk into place.
                 runCloneCountdown(cloneSettings.delay, status: CloneStatus.recordCountdown) { [weak self] in
                     guard let self = self else { return }
-                    self.cloneStatus = self.clonePlayer == nil ? .none : .ready
+                    self.cloneStatus = self.idleCloneStatus
                     guard self.mode == .video, self.activity == .ready, self.foreground, self.session.isRunning else { return }
                     self.requestVideoStart()
                 }
@@ -386,63 +383,34 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 turn = .portrait
             }
         }
-        // Sideways, the waist and abs follow your hips and keep the size they had on your body.
+        // Sideways, the waist follows your hips and keeps the size it had on your body.
         let body = turn.isSideways ? reshape.turnedSideways(for: source.extent.size) : reshape
-        let sixPack = turn.isSideways ? absSettings.turnedSideways(for: source.extent.size) : absSettings
-        // One hip follower serves both the waist target and the abs.
-        let followsWaist = mode.supportsReshape && body.isFollowingHips
-        let followsAbs = mode.supportsReshape && sixPack.isFollowingHips
         var hips: HipFollower.Update?
-        if followsWaist || followsAbs {
-            let preferred = followsWaist
-                ? CGPoint(x: body.manual.center.x, y: body.manual.center.y + 0.035)
-                : CGPoint(x: sixPack.center.x, y: sixPack.center.y + 0.16)
+        if mode.supportsReshape, body.isFollowingHips {
             hips = hipFollower.update(pixels, aspect: Double(source.extent.height / source.extent.width),
-                                      preferred: preferred)
+                                      preferred: CGPoint(x: body.manual.center.x, y: body.manual.center.y + 0.035))
         }
-        let reshapedImage: CIImage
-        if mode.supportsReshape, body.strength > 0 {
-            switch body.mode {
-            case .manual:
-                reshapedImage = reshapeManually(source, hips: hips, settings: body)
-            case .tracking:
-                let (result, status) = torsoTracker.process(pixels, image: source, settings: body)
-                torsoTracking = status
-                reshapedImage = result
-            }
-        } else {
-            reshapedImage = source
-        }
-        let shaped = shapeAbs(reshapedImage, hips: hips, settings: sixPack)
-        let cloning = mode == .video && (cloneCapturing || clonePlayer != nil)
-        let matte = personMatte(for: look, image: reshapedImage, pixels: reshapedImage === source ? pixels : nil,
-                                required: cloning)
+        let shaped = mode.supportsReshape && body.strength > 0 ? reshapeManually(source, hips: hips, settings: body) : source
+        let cloning = mode == .video && (cloneCapturing || !clonePlayers.isEmpty)
+        let matte = personMatte(for: look, image: shaped, pixels: shaped === source ? pixels : nil, required: cloning)
         // The clone is stored with its body edits but before the filter, so the filter is applied once to
         // both of you together.
         if cloneCapturing { captureClone(shaped, matte: matte, at: timestamp) }
         var scene = shaped
         var filterMatte = look.needsPersonMatte ? matte : nil
-        if mode == .video, let player = clonePlayer {
-            // A recording starts the clone from its beginning and plays it once.
-            if activity == .startingVideo, recording == nil, audioSettings != nil { player.restart(once: true) }
-            if timestamp.isNumeric, let clone = player.frame(at: timestamp.seconds),
-               clone.extent.size == shaped.extent.size,
-               let placed = CloneKernels.composite(shaped, clone: clone, liveMatte: matte) {
+        if mode == .video, !clonePlayers.isEmpty {
+            // A recording starts every clone from its beginning and plays each once.
+            if activity == .startingVideo, recording == nil, audioSettings != nil {
+                clonePlayers.forEach { $0.restart(once: true) }
+            }
+            if timestamp.isNumeric, let clones = stackedClones(at: timestamp.seconds, size: shaped.extent.size),
+               let placed = CloneKernels.composite(shaped, clone: clones, liveMatte: matte) {
                 scene = placed
-                if let matte = matte, look.needsPersonMatte { filterMatte = CloneKernels.bothPeople(matte, clone: clone) }
+                if let matte = matte, look.needsPersonMatte { filterMatte = CloneKernels.bothPeople(matte, clone: clones) }
             }
         }
         publishFrame(look.apply(to: scene, personMatte: filterMatte, grainPhase: grainPhase(at: timestamp)),
                      timestamp: timestamp, turn: turn)
-    }
-
-    private func shapeAbs(_ image: CIImage, hips: HipFollower.Update?, settings: AbsSettings) -> CIImage {
-        guard mode.supportsReshape, settings.strength > 0 else { return image }
-        guard settings.followHips else { return AbsShading.apply(to: image, settings: settings) ?? image }
-        let center = hips?.anchor?.target(offset: settings.followOffset)
-        setFollowedAbs(center)
-        guard let center = center, let hips = hips else { return image }
-        return AbsShading.apply(to: image, settings: settings, following: center, visibility: hips.visibility) ?? image
     }
 
     private func reshapeManually(_ image: CIImage, hips: HipFollower.Update?, settings: TorsoReshapeSettings) -> CIImage {
@@ -660,7 +628,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         activity = .configuring
         configureGeneration += 1
         lidarFramesArrived = false
-        clearClone()
+        clearClones()
         if session.isRunning { session.stopRunning() }
         input = nil
         frames.store(nil)
@@ -824,7 +792,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             let maximum = max(minimum, min(device.maxAvailableVideoZoomFactor, 15 * rawZoomAt1x))
             let clamped = min(max(rawZoom, minimum), maximum)
             if abs(clamped - device.videoZoomFactor) > device.videoZoomFactor * 0.14 {
-                if reshape.isTracking || reshape.isFollowingHips { resetTorsoTracking() }
+                if reshape.isFollowingHips { resetTorsoTracking() }
                 liveMatte = nil
             }
             device.videoZoomFactor = clamped
@@ -846,11 +814,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         let renderer = context
         let captureLook = look
         let captureReshape = reshape
-        let captureAbs = mode.supportsReshape ? absSettings : AbsSettings()
-        let reference = captureReshape.isTracking ? torsoTracker.captureReference : nil
         let captureTurn = appliedTurn
-        let hipReference = captureTurn.isSideways || captureReshape.isFollowingHips || captureAbs.isFollowingHips
-            ? hipFollower.captureReference : nil
+        let hipReference = captureTurn.isSideways || captureReshape.isFollowingHips ? hipFollower.captureReference : nil
         let capture = PhotoCapture { [weak self] result in
             guard let self = self else { return }
             self.queue.async { self.photoCapture = nil }
@@ -858,7 +823,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 do {
                     let data = try result.get()
                     let sideways = captureTurn.isSideways
-                    if !sideways, captureLook.isNeutral, captureReshape.strength == 0, captureAbs.strength == 0 {
+                    if !sideways, captureLook.isNeutral, captureReshape.strength == 0 {
                         CaptureMedia.saveJPEG(data) { self.saved("Photo saved", error: $0) }
                         return
                     }
@@ -868,23 +833,20 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                     // A sideways photo is saved upright and wide, like the preview.
                     let image = captureTurn.upright(decoded)
                     let photoReshape = sideways ? captureReshape.turnedSideways(for: image.extent.size) : captureReshape
-                    let photoAbs = sideways ? captureAbs.turnedSideways(for: image.extent.size) : captureAbs
                     let reshaped: CIImage?
-                    switch photoReshape.mode {
-                    case .manual:
-                        reshaped = photoReshape.isFollowingHips
-                            ? HipFollower.reshapePhoto(image, settings: photoReshape, reference: hipReference)
-                            : TorsoWarp.applyManual(to: image, settings: photoReshape)
-                    case .tracking:
-                        reshaped = TorsoTracker.reshapePhoto(image, settings: photoReshape, reference: reference)
+                    if photoReshape.strength == 0 {
+                        reshaped = nil
+                    } else if photoReshape.isFollowingHips {
+                        reshaped = HipFollower.reshapePhoto(image, settings: photoReshape, reference: hipReference)
+                    } else {
+                        reshaped = TorsoWarp.applyManual(to: image, settings: photoReshape)
                     }
-                    let shaped = AbsShading.applyPhoto(reshaped ?? image, settings: photoAbs, reference: hipReference)
-                    let unapplied = photoReshape.strength > 0 && reshaped == nil || photoAbs.strength > 0 && shaped == nil
-                    let message = unapplied ? "Photo saved without body edits" : "Photo saved"
-                    if !sideways, reshaped == nil, shaped == nil, captureLook.isNeutral {
+                    let unapplied = photoReshape.strength > 0 && reshaped == nil
+                    let message = unapplied ? "Photo saved without the waist edit" : "Photo saved"
+                    if !sideways, reshaped == nil, captureLook.isNeutral {
                         CaptureMedia.saveJPEG(data) { self.saved(message, error: $0) }
                     } else {
-                        CaptureMedia.saveImage(captureLook.applyToStill(shaped ?? reshaped ?? image), context: renderer) {
+                        CaptureMedia.saveImage(captureLook.applyToStill(reshaped ?? image), context: renderer) {
                             self.saved(message, error: $0)
                         }
                     }
@@ -965,7 +927,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         let message = mode == .lidar ? "LiDAR video saved" : "Video saved"
         recording = nil
         audioSettings = nil
-        clonePlayer?.restart(once: false)
+        loopClones()
         activity = .saving
         Diagnostics.step("stopping a \(mode.rawValue) recording")
         removeMicrophone()
@@ -989,7 +951,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private func cancelVideoStart() {
         audioSettings = nil
         startTicket = nil
-        clonePlayer?.restart(once: false)
+        loopClones()
         removeMicrophone()
         restoreReady()
     }
@@ -1210,7 +1172,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 try writer.append(cutout, shape: CloneWriter.shape(of: matte), at: timestamp, context: context)
             }
         } catch {
-            clearClone()
+            stopClonePrompts()
             report(error)
             return
         }
@@ -1227,7 +1189,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         cloneCapturing = false
         cloneCaptureStart = nil
         guard let writer = cloneWriter else {
-            cloneStatus = .none
+            loopClones()
+            cloneStatus = idleCloneStatus
             report(CameraFailure.cloneFailed)
             return
         }
@@ -1244,30 +1207,47 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 }
                 switch result {
                 case let .success(clip):
-                    self.clonePlayer = ClonePlayer(clip: clip)
-                    self.cloneStatus = .ready
-                    self.emit(.notice("Clone placed. Step to the other side.", isError: false))
+                    self.clonePlayers.append(ClonePlayer(clip: clip))
+                    self.loopClones()
+                    self.cloneStatus = self.idleCloneStatus
+                    let count = self.clonePlayers.count
+                    self.emit(.notice(count < CloneSettings.maxClones
+                        ? "Clone \(count) placed. Add another or step into a free spot."
+                        : "Clone \(count) placed. Step into a free spot.", isError: false))
                 case let .failure(error):
-                    self.cloneStatus = .none
+                    self.loopClones()
+                    self.cloneStatus = self.idleCloneStatus
                     self.report(error)
                 }
             }
         }
     }
 
-    /// Cancels countdowns and an unfinished clone. A finished clone stays and starts its loop again.
-    private func stopClonePrompts() {
-        cloneCountdown?.cancel()
-        cloneCountdown = nil
-        if clonePlayer == nil || cloneCapturing {
-            if cloneStatus != .none { clearClone() }
-        } else {
-            clonePlayer?.restart(once: false)
-            cloneStatus = .ready
+    private var idleCloneStatus: CloneStatus { clonePlayers.isEmpty ? .none : .ready(clonePlayers.count) }
+
+    /// Every clone in one picture, newer clones in front of older ones.
+    private func stackedClones(at time: Double, size: CGSize) -> CIImage? {
+        var stack: CIImage?
+        for player in clonePlayers {
+            // Each clone is asked for a frame every time, so all of them keep the same time.
+            guard let frame = player.frame(at: time), frame.extent.size == size else { continue }
+            stack = stack.map { frame.composited(over: $0) } ?? frame
         }
+        return stack
     }
 
-    private func clearClone() {
+    private func loopClones() {
+        clonePlayers.forEach { $0.restart(once: false) }
+    }
+
+    /// Cancels countdowns and an unfinished clone. Finished clones stay and start their loops again.
+    private func stopClonePrompts() {
+        dropCloneCapture()
+        loopClones()
+        cloneStatus = idleCloneStatus
+    }
+
+    private func dropCloneCapture() {
         cloneGeneration += 1
         cloneCountdown?.cancel()
         cloneCountdown = nil
@@ -1275,9 +1255,13 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         cloneCaptureStart = nil
         cloneWriter?.cancel()
         cloneWriter = nil
-        let clip = clonePlayer?.clip
-        clonePlayer = nil
-        if let clip = clip { try? FileManager.default.removeItem(at: clip.url) }
+    }
+
+    private func clearClones() {
+        dropCloneCapture()
+        let clips = clonePlayers.map(\.clip)
+        clonePlayers.removeAll()
+        clips.forEach { try? FileManager.default.removeItem(at: $0.url) }
         cloneStatus = .none
     }
 
@@ -1327,19 +1311,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
 
     private func resetTorsoTracking() {
-        torsoTracker.reset()
         hipFollower.reset()
         setFollowedWaist(nil)
-        setFollowedAbs(nil)
-        torsoTracking = mode.supportsReshape && (reshape.isTracking || reshape.isFollowingHips) ? .searching : .off
-    }
-
-    private func setFollowedAbs(_ center: CGPoint?) {
-        if let current = followedAbs, let center = center,
-           hypot(current.x - center.x, current.y - center.y) < 0.0018 { return }
-        guard followedAbs != center else { return }
-        followedAbs = center
-        emit(.followedAbs(center))
+        torsoTracking = mode.supportsReshape && reshape.isFollowingHips ? .searching : .off
     }
 
     private func setFollowedWaist(_ center: CGPoint?) {

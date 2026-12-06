@@ -4,6 +4,8 @@ import CoreImage
 struct CloneSettings: Equatable {
     static let lengths = [15, 30, 60]
     static let delays = [5, 10, 15]
+    /// More clones crowd the frame and each one costs another video to decode.
+    static let maxClones = 3
 
     /// Seconds of you recorded as the clone.
     var length = 30
@@ -16,7 +18,8 @@ enum CloneStatus: Equatable {
     case countdown(Int)
     case capturing(Int)
     case saving
-    case ready
+    /// How many clones are placed.
+    case ready(Int)
     case recordCountdown(Int)
 
     var isBusy: Bool {
@@ -24,6 +27,11 @@ enum CloneStatus: Equatable {
         case .countdown, .capturing, .saving, .recordCountdown: return true
         case .none, .ready: return false
         }
+    }
+
+    var placed: Int {
+        if case let .ready(count) = self { return count }
+        return 0
     }
 }
 

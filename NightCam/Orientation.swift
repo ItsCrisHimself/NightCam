@@ -118,25 +118,12 @@ extension TorsoReshapeSettings {
     /// same size on your body. The position follows your hips, since the portrait placement doesn't apply.
     func turnedSideways(for size: CGSize) -> TorsoReshapeSettings {
         var body = self
-        guard body.mode == .manual, size.width > 0, size.height > 0 else { return body }
+        guard size.width > 0, size.height > 0 else { return body }
         let ratio = size.height / size.width
         body.manual.followHips = true
         body.manual.width *= Double(ratio)
         body.manual.height /= Double(ratio)
         body.manual.followOffset = CGPoint(x: body.manual.followOffset.x * ratio, y: body.manual.followOffset.y / ratio)
         return body
-    }
-}
-
-extension AbsSettings {
-    func turnedSideways(for size: CGSize) -> AbsSettings {
-        var sixPack = self
-        guard size.width > 0, size.height > 0 else { return sixPack }
-        let ratio = size.height / size.width
-        sixPack.followHips = true
-        sixPack.width *= Double(ratio)
-        sixPack.height /= Double(ratio)
-        sixPack.followOffset = CGPoint(x: sixPack.followOffset.x * ratio, y: sixPack.followOffset.y / ratio)
-        return sixPack
     }
 }
