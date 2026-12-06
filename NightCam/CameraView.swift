@@ -109,7 +109,9 @@ struct CameraView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @StateObject private var camera = CameraModel()
-    @State private var pinchBase: CGFloat?
+    @GestureState private var pinchStart: CGFloat?
+    /// The zoom slider's position while it's being dragged, so it doesn't jump back between camera updates.
+    @State private var zoomDraft: Double?
     @State private var focusPoint: CGPoint?
     @State private var focusToken = UUID()
     @State private var framing = ViewfinderFraming.fill
@@ -188,15 +190,13 @@ struct CameraView: View {
                     if !viewOnly {
                         if showAdjustments {
                             adjustmentPanel.frame(maxWidth: 640)
-                        } else if showsDepthReadout, !camera.lidar.display.isDepthOnly {
-                            depthLegend
+                        } else {
+                            if showsDepthReadout, !camera.lidar.display.isDepthOnly { depthLegend }
+                            if showsZoom { zoomSlider.frame(maxWidth: 460) }
                         }
                     }
                 }
                 .padding(.bottom, 4)
-                if !viewOnly, !showAdjustments, showsLensControls {
-                    lensControls(vertical: true).padding(.horizontal, 4)
-                }
             }
             if !viewOnly, !controlsOnLeft { sideColumn }
         }
@@ -336,11 +336,12 @@ struct CameraView: View {
             }
             .coordinateSpace(name: "viewfinder")
             .simultaneousGesture(MagnificationGesture()
-                .onChanged { value in
-                    if pinchBase == nil { pinchBase = camera.info.zoom }
-                    if let base = pinchBase { camera.engine.zoom(base * value) }
-                }
-                .onEnded { _ in pinchBase = nil })
+                .updating($pinchStart) { value, start, _ in
+                    // Starts from the current zoom every pinch, even if the last one was cut off.
+                    let base = start ?? camera.info.zoom
+                    start = base
+                    camera.engine.zoom(base * value)
+                })
         }
         .clipped()
     }
@@ -497,27 +498,62 @@ struct CameraView: View {
         }
     }
 
-    private var showsLensControls: Bool { camera.mode != .lidar && !camera.info.front && !camera.info.lenses.isEmpty }
+    /// Every camera but LiDAR zooms, front and back.
+    private var showsZoom: Bool { camera.mode != .lidar }
 
-    private func lensControls(vertical: Bool = false) -> some View {
-        let layout = vertical ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 4))
-        return layout {
-            ForEach(camera.info.lenses) { lens in
-                let selected = abs(camera.info.zoom - lens.rawValue) < 0.08
-                Button { camera.engine.selectLens(lens) } label: {
-                    Text(lens.label)
-                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(selected ? .black : .white)
-                        .frame(width: 45, height: 40)
-                        .background(selected ? accent : .clear, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .disabled(camera.activity != .ready)
+    /// The camera's zoom range. Before the camera reports one, a typical range keeps the slider usable.
+    private var zoomRange: (low: Double, high: Double) {
+        let low = Double(camera.info.minZoom)
+        let high = Double(camera.info.maxZoom)
+        return high > low * 1.01 ? (low, high) : (1, 10)
+    }
+
+    /// 0% is the widest the camera goes and 100% the closest. The steps are even to the eye, like a pinch.
+    private func zoomFraction(_ zoom: Double) -> Double {
+        let range = zoomRange
+        return min(1, max(0, log(max(zoom, range.low) / range.low) / log(range.high / range.low)))
+    }
+
+    private func zoomValue(_ fraction: Double) -> Double {
+        let range = zoomRange
+        return range.low * pow(range.high / range.low, fraction)
+    }
+
+    private var zoomSlider: some View {
+        let fraction = zoomDraft ?? zoomFraction(Double(camera.info.zoom))
+        let zoom = zoomDraft.map(zoomValue) ?? Double(camera.info.zoom)
+        let percent = Int((fraction * 100).rounded())
+        return HStack(spacing: 10) {
+            Image(systemName: "minus.magnifyingglass")
+                .font(.system(size: 15, weight: .semibold))
+                .accessibilityHidden(true)
+            Slider(value: Binding(get: { fraction }, set: { value in
+                zoomDraft = value
+                camera.engine.zoom(CGFloat(zoomValue(value)))
+            }), in: 0...1, onEditingChanged: { editing in
+                if !editing { zoomDraft = nil }
+            })
+            .tint(accent)
+            .accessibilityLabel("Zoom")
+            .accessibilityValue("\(percent) percent, \(zoom.formatted(.number.precision(.fractionLength(1)))) times")
+            Image(systemName: "plus.magnifyingglass")
+                .font(.system(size: 15, weight: .semibold))
+                .accessibilityHidden(true)
+            VStack(alignment: .trailing, spacing: 0) {
+                Text("\(percent)%")
+                    .font(.system(size: 14, weight: .bold).monospacedDigit())
+                Text("\(zoom.formatted(.number.precision(.fractionLength(1))))×")
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
+            .frame(minWidth: 44, alignment: .trailing)
+            .accessibilityHidden(true)
         }
-        .padding(4)
+        .foregroundStyle(.white)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
         .background(.black.opacity(0.72), in: Capsule())
+        .disabled(!(camera.activity == .ready || camera.activity == .recording))
     }
 
     private var controls: some View {
@@ -526,7 +562,7 @@ struct CameraView: View {
                 adjustmentPanel
             } else {
                 if showsDepthReadout, !camera.lidar.display.isDepthOnly { depthLegend }
-                if showsLensControls { lensControls() }
+                if showsZoom { zoomSlider }
                 modeControls()
             }
             shutterRow

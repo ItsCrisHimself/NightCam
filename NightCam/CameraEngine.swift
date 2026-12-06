@@ -237,26 +237,6 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
     }
 
-    func selectLens(_ lens: CameraLens) {
-        queue.async { [self] in
-            guard activity == .ready, mode != .lidar, !wantsFront, backCameras[lens] != nil else { return }
-            let previous = backLens
-            backLens = lens
-            // A different lens moves the picture, so a placed clone would no longer line up.
-            if previous != lens { clearClones() }
-            if input?.device.isVirtualDevice == true || previous == lens {
-                resetTorsoTracking()
-                applyLens(lens)
-            } else {
-                do { try configure() }
-                catch {
-                    backLens = previous
-                    recoverConfiguration(after: error)
-                }
-            }
-        }
-    }
-
     func zoom(_ value: CGFloat) {
         queue.async { [self] in
             guard mode != .lidar, activity == .ready || activity == .recording else { return }
@@ -883,6 +863,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         if mode != .longExposure, (try? device.lockForConfiguration()) != nil {
             setSteadyFrameRate(device)
             device.unlockForConfiguration()
+            // A phone that's still hot after switching cameras stays slowed down.
+            relievePressure(on: device)
         }
         if mode == .longExposure, exposureSettings.farFocus { updateFarFocus() }
         activity = .ready
@@ -985,13 +967,14 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             let minimum = max(1, device.minAvailableVideoZoomFactor)
             let maximum = max(minimum, min(device.maxAvailableVideoZoomFactor, 15 * rawZoomAt1x))
             let clamped = min(max(rawZoom, minimum), maximum)
-            if abs(clamped - device.videoZoomFactor) > device.videoZoomFactor * 0.14 {
-                if reshape.isFollowingHips { resetTorsoTracking() }
-                liveMatte = nil
+            // The body matte keeps going through a zoom; starting it over on every step stalled the camera.
+            if abs(clamped - device.videoZoomFactor) > device.videoZoomFactor * 0.14, reshape.isFollowingHips {
+                resetTorsoTracking()
             }
             device.videoZoomFactor = clamped
             emit(.camera(CameraInfo(front: wantsFront, lenses: CameraLens.allCases.filter { backCameras[$0] != nil },
                                     zoom: device.videoZoomFactor / rawZoomAt1x,
+                                    minZoom: minimum / rawZoomAt1x, maxZoom: maximum / rawZoomAt1x,
                                     supportsFarFocus: device.isLockingFocusWithCustomLensPositionSupported)))
         } catch { report(error) }
     }
