@@ -2,6 +2,14 @@ import AVFoundation
 import CoreImage
 import Metal
 
+/// What the zoom queue needs to zoom a camera without touching the camera queue's state.
+private struct ZoomCamera {
+    let device: AVCaptureDevice
+    let rawAt1x: CGFloat
+    let front: Bool
+    let lenses: [CameraLens]
+}
+
 final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                           AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureDataOutputSynchronizerDelegate {
     let metalDevice = MTLCreateSystemDefaultDevice()
@@ -36,8 +44,17 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             guard activity != oldValue else { return }
             emit(.activity(activity))
             pcLink.setStatus(linkStatus)
+            updateZoomCamera()
         }
     }
+    /// Zoom runs on its own queue, so the slider and pinch answer at once even while 4K frames keep the
+    /// camera queue busy. Only the newest zoom asked for is applied.
+    private let zoomQueue = DispatchQueue(label: "com.nightcam.zoom", qos: .userInteractive)
+    /// Guards the two below.
+    private let zoomLock = NSLock()
+    /// The camera the slider zooms, set by the camera queue while zooming is allowed; nil otherwise.
+    private var zoomCamera: ZoomCamera?
+    private var requestedZoom: CGFloat?
     /// The picture for NightCam Viewer on a computer, over the USB cable only.
     private let pcLink = PCLink()
     private var foreground = true
@@ -105,6 +122,18 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var cloneCapturing = false
     private var cloneCaptureStart: Double?
     private var cloneWriter: CloneWriter?
+    /// Clone frames are drawn and saved here, so recording a clone never holds up the camera queue.
+    private let cloneQueue = DispatchQueue(label: "com.nightcam.clone", qos: .userInitiated)
+    private lazy var cloneContext = metalDevice.map { CIContext(mtlDevice: $0, options: [.cacheIntermediates: false]) }
+        ?? CIContext(options: [.cacheIntermediates: false])
+    /// Guards cloneFramesPending, which the clone queue also touches.
+    private let cloneLock = NSLock()
+    private var cloneFramesPending = 0
+    /// Clones are kept at 1080p at most: 4K clones were too much to save and play back live. They're
+    /// scaled up to fit a 4K picture.
+    private static let cloneLongSide: CGFloat = 1920
+    /// 4K is for the recording and NightCam Viewer; the phone's own preview is worked on at this size.
+    private static let previewLongSide: CGFloat = 1920
     /// Placed clones, oldest first. Newer clones stand in front of older ones.
     private var clonePlayers = [ClonePlayer]()
     private var cloneGeneration = 0
@@ -238,10 +267,12 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
 
     func zoom(_ value: CGFloat) {
-        queue.async { [self] in
-            guard mode != .lidar, activity == .ready || activity == .recording else { return }
-            applyZoom(value)
-        }
+        zoomLock.lock()
+        let scheduled = requestedZoom != nil
+        requestedZoom = value
+        zoomLock.unlock()
+        guard !scheduled else { return }
+        zoomQueue.async { [weak self] in self?.applyRequestedZoom() }
     }
 
     func setLook(_ look: CameraLook) {
@@ -409,14 +440,25 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         // all see the room the right way up. The screen stays portrait, so it's turned back to show.
         var turn = frameTurn()
         var source = cameraImage
-        var pixels = cameraPixels
+        var pixels: CVPixelBuffer? = cameraPixels
+        // A 4K frame is turned without drawing a copy, so the camera queue never waits on a 4K drawing.
+        let large = max(cameraImage.extent.width, cameraImage.extent.height) > 2000
         if turn.isSideways {
-            if let upright = turnedUpright(cameraImage, turn: turn) {
+            if large {
+                source = turn.upright(cameraImage)
+                pixels = nil
+            } else if let upright = turnedUpright(cameraImage, turn: turn) {
                 source = upright.image
                 pixels = upright.pixels
             } else {
                 turn = .portrait
             }
+        }
+        // 4K is for the recording and NightCam Viewer. The phone's own preview is worked on at 1080p, which
+        // keeps zoom, buttons, settings and the clone quick.
+        if large, recording == nil, activity != .startingVideo, !pcLink.isConnected {
+            source = Self.fitted(source, longSide: Self.previewLongSide)
+            pixels = nil
         }
         // Sideways, the waist follows your hips and keeps the size it had on your body.
         let body = turn.isSideways ? reshape.turnedSideways(for: source.extent.size) : reshape
@@ -425,9 +467,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         let retouching = mode.supportsReshape && retouch.isOn && Retouch.isAvailable
         // Finding you, your hips and your face uses a smaller copy of a 4K frame.
         let analyzes = following || cloning || retouching || look.needsPersonMatte
-        let analysis = analyzes ? analysisPixels(source, pixels: pixels) : pixels
+        let analysis = analyzes ? analysisPixels(source, pixels: pixels) : nil
         var hips: HipFollower.Update?
-        if following {
+        if following, let analysis = analysis {
             hips = hipFollower.update(analysis, aspect: Double(source.extent.height / source.extent.width),
                                       preferred: CGPoint(x: body.manual.center.x, y: body.manual.center.y + 0.035))
         }
@@ -437,7 +479,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         // Clear skin and body hair come before the clone and the filter, so both of you get them under any filter.
         let retouched = retouching
             ? Retouch.apply(retouch, to: shaped, matte: matte,
-                            faces: faceFinder.faces(in: analysis, extent: shaped.extent, at: ProcessInfo.processInfo.systemUptime))
+                            faces: analysis.map {
+                                faceFinder.faces(in: $0, extent: shaped.extent, at: ProcessInfo.processInfo.systemUptime)
+                            } ?? [])
             : shaped
         // The clone is stored with its body edits but before the filter, so the filter is applied once to
         // both of you together.
@@ -687,11 +731,13 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     /// A smaller copy of a 4K frame for finding you, your hips and your face. Vision looks at a few hundred
     /// pixels anyway, so this only saves time.
-    private func analysisPixels(_ image: CIImage, pixels: CVPixelBuffer) -> CVPixelBuffer {
+    private func analysisPixels(_ image: CIImage, pixels: CVPixelBuffer?) -> CVPixelBuffer? {
         let extent = image.extent
         let longSide = max(extent.width, extent.height)
-        guard longSide > 2000 else { return pixels }
-        let size = CGSize(width: (extent.width * 1280 / longSide).rounded(), height: (extent.height * 1280 / longSide).rounded())
+        if let pixels = pixels, longSide <= 2000 { return pixels }
+        guard longSide >= 16, !extent.isInfinite else { return pixels }
+        let fit = min(1, 1280 / longSide)
+        let size = CGSize(width: (extent.width * fit).rounded(), height: (extent.height * fit).rounded())
         if analysisPool?.size != size {
             analysisPool = nil
             let attributes: [String: Any] = [
@@ -714,6 +760,27 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                                                              ty: -extent.minY * size.height / extent.height))
         context.render(fitted, to: small, bounds: CGRect(origin: .zero, size: size), colorSpace: CaptureMedia.colorSpace)
         return small
+    }
+
+    /// `image` scaled so its long side is `longSide`, at the origin.
+    private static func fitted(_ image: CIImage, longSide: CGFloat) -> CIImage {
+        let extent = image.extent
+        let long = max(extent.width, extent.height)
+        guard long > longSide else { return image }
+        let fit = longSide / long
+        return fitted(image, to: CGSize(width: (extent.width * fit).rounded(), height: (extent.height * fit).rounded()))
+    }
+
+    /// `image` stretched to exactly `size`, at the origin. Used where only the scale differs.
+    private static func fitted(_ image: CIImage, to size: CGSize) -> CIImage {
+        let extent = image.extent
+        guard extent.size != size || extent.origin != .zero, extent.width > 0, extent.height > 0,
+              !extent.isInfinite, size.width > 0, size.height > 0 else { return image }
+        let scaleX = size.width / extent.width
+        let scaleY = size.height / extent.height
+        let transform = CGAffineTransform(a: scaleX, b: 0, c: 0, d: scaleY,
+                                          tx: -extent.minX * scaleX, ty: -extent.minY * scaleY)
+        return image.clampedToExtent().transformed(by: transform).cropped(to: CGRect(origin: .zero, size: size))
     }
 
     /// Starts the recording on its first frame, then adds each frame to it.
@@ -958,25 +1025,65 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
     }
 
+    /// Camera queue only.
     private func applyZoom(_ zoom: CGFloat) {
-        guard zoom.isFinite, let device = input?.device else { return }
+        guard let camera = currentZoomCamera() else { return }
+        if setZoom(zoom, on: camera), reshape.isFollowingHips { resetTorsoTracking() }
+    }
+
+    private func currentZoomCamera() -> ZoomCamera? {
+        guard let device = input?.device else { return nil }
+        return ZoomCamera(device: device, rawAt1x: rawZoomAt1x, front: wantsFront,
+                          lenses: CameraLens.allCases.filter { backCameras[$0] != nil })
+    }
+
+    /// Camera queue only. Lets the zoom queue zoom the current camera while it's ready or recording.
+    private func updateZoomCamera() {
+        let camera = mode != .lidar && (activity == .ready || activity == .recording) ? currentZoomCamera() : nil
+        zoomLock.lock()
+        zoomCamera = camera
+        zoomLock.unlock()
+    }
+
+    /// Zoom queue.
+    private func applyRequestedZoom() {
+        zoomLock.lock()
+        let value = requestedZoom
+        requestedZoom = nil
+        let camera = zoomCamera
+        zoomLock.unlock()
+        guard let value = value, let camera = camera else { return }
+        if setZoom(value, on: camera) {
+            queue.async { [self] in
+                if reshape.isFollowingHips { resetTorsoTracking() }
+            }
+        }
+    }
+
+    /// Returns true after a big jump, when hip tracking should start over.
+    @discardableResult
+    private func setZoom(_ zoom: CGFloat, on camera: ZoomCamera) -> Bool {
+        guard zoom.isFinite else { return false }
+        let device = camera.device
         do {
             try device.lockForConfiguration()
             defer { device.unlockForConfiguration() }
-            let rawZoom = zoom * rawZoomAt1x
+            let rawZoom = zoom * camera.rawAt1x
             let minimum = max(1, device.minAvailableVideoZoomFactor)
-            let maximum = max(minimum, min(device.maxAvailableVideoZoomFactor, 15 * rawZoomAt1x))
+            let maximum = max(minimum, min(device.maxAvailableVideoZoomFactor, 15 * camera.rawAt1x))
             let clamped = min(max(rawZoom, minimum), maximum)
             // The body matte keeps going through a zoom; starting it over on every step stalled the camera.
-            if abs(clamped - device.videoZoomFactor) > device.videoZoomFactor * 0.14, reshape.isFollowingHips {
-                resetTorsoTracking()
-            }
+            let jumped = abs(clamped - device.videoZoomFactor) > device.videoZoomFactor * 0.14
             device.videoZoomFactor = clamped
-            emit(.camera(CameraInfo(front: wantsFront, lenses: CameraLens.allCases.filter { backCameras[$0] != nil },
-                                    zoom: device.videoZoomFactor / rawZoomAt1x,
-                                    minZoom: minimum / rawZoomAt1x, maxZoom: maximum / rawZoomAt1x,
+            emit(.camera(CameraInfo(front: camera.front, lenses: camera.lenses,
+                                    zoom: clamped / camera.rawAt1x,
+                                    minZoom: minimum / camera.rawAt1x, maxZoom: maximum / camera.rawAt1x,
                                     supportsFarFocus: device.isLockingFocusWithCustomLensPositionSupported)))
-        } catch { report(error) }
+            return jumped
+        } catch {
+            report(error)
+            return false
+        }
     }
 
     private func takePhoto(authorized: Bool) {
@@ -1322,15 +1429,18 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private func runCloneCountdown(_ seconds: Int, status: @escaping (Int) -> CloneStatus,
                                    then finish: @escaping () -> Void) {
         cloneCountdown?.cancel()
-        var remaining = max(1, seconds)
-        cloneStatus = status(remaining)
+        let total = max(1, seconds)
+        let deadline = DispatchTime.now() + .seconds(total)
+        cloneStatus = status(total)
+        // Counts from the clock a few times a second, so a busy moment can't make it stall or skip.
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(20))
+        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250), leeway: .milliseconds(20))
         timer.setEventHandler { [weak self] in
             guard let self = self else { return }
-            remaining -= 1
-            if remaining > 0 {
-                self.cloneStatus = status(remaining)
+            let now = DispatchTime.now()
+            if now < deadline {
+                let remaining = Double(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000
+                self.cloneStatus = status(max(1, Int(ceil(remaining))))
                 return
             }
             self.cloneCountdown?.cancel()
@@ -1349,9 +1459,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         do {
             // A frame where the person matte failed is skipped rather than saved without a cutout.
             if let matte = matte, let cutout = CloneKernels.cutout(image, matte: matte) {
-                let writer = try cloneWriter ?? CloneWriter(size: image.extent.size)
+                let writer = try cloneWriter ?? CloneWriter(size: Self.cloneSize(for: image.extent.size))
                 cloneWriter = writer
-                try writer.append(cutout, shape: CloneWriter.shape(of: matte), at: timestamp, context: context)
+                saveCloneFrame(Self.fitted(cutout, to: writer.size), shape: CloneWriter.shape(of: matte),
+                               at: timestamp, to: writer)
             }
         } catch {
             stopClonePrompts()
@@ -1367,6 +1478,39 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
     }
 
+    /// Draws and saves a clone frame on the clone queue. If it falls behind, frames are skipped there instead
+    /// of slowing the camera.
+    private func saveCloneFrame(_ frame: CIImage, shape: [UInt8]?, at timestamp: CMTime, to writer: CloneWriter) {
+        cloneLock.lock()
+        let busy = cloneFramesPending >= 3
+        if !busy { cloneFramesPending += 1 }
+        cloneLock.unlock()
+        guard !busy else { return }
+        let renderer = cloneContext
+        let generation = cloneGeneration
+        cloneQueue.async { [weak self] in
+            var failure: Error?
+            do { try writer.append(frame, shape: shape, at: timestamp, context: renderer) }
+            catch { failure = error }
+            guard let self = self else { return }
+            self.cloneLock.lock()
+            self.cloneFramesPending = max(0, self.cloneFramesPending - 1)
+            self.cloneLock.unlock()
+            guard let failure = failure else { return }
+            self.queue.async {
+                guard self.cloneGeneration == generation, self.cloneCapturing else { return }
+                self.stopClonePrompts()
+                self.report(failure)
+            }
+        }
+    }
+
+    /// Even sizes, 1080p at most, with the picture's shape.
+    private static func cloneSize(for size: CGSize) -> CGSize {
+        let fit = min(1, cloneLongSide / max(size.width, size.height, 1))
+        return CGSize(width: max(2, (size.width * fit / 2).rounded() * 2), height: max(2, (size.height * fit / 2).rounded() * 2))
+    }
+
     private func finishCloneCapture() {
         cloneCapturing = false
         cloneCaptureStart = nil
@@ -1380,7 +1524,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         cloneStatus = .saving
         Diagnostics.step("saving a clone")
         let generation = cloneGeneration
-        writer.finish { [weak self] result in
+        // After the frames still being saved on the clone queue.
+        cloneQueue.async { writer.finish { [weak self] result in
             guard let self = self else { return }
             self.queue.async {
                 guard self.cloneGeneration == generation else {
@@ -1402,7 +1547,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                     self.report(error)
                 }
             }
-        }
+        } }
     }
 
     /// What NightCam Viewer shows over the picture, matching the phone's countdowns.
@@ -1430,7 +1575,13 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         var stack: CIImage?
         for player in clonePlayers {
             // Each clone is asked for a frame every time, so all of them keep the same time.
-            guard let frame = player.frame(at: time), frame.extent.size == size else { continue }
+            guard let clip = player.frame(at: time), clip.extent.width > 0, clip.extent.height > 0,
+                  size.width > 0, size.height > 0 else { continue }
+            // Clones are kept at 1080p at most and scaled up for a 4K picture. One turned the other way is left out.
+            let clipShape = clip.extent.width / clip.extent.height
+            let pictureShape = size.width / size.height
+            guard abs(clipShape - pictureShape) < pictureShape * 0.02 else { continue }
+            let frame = Self.fitted(clip, to: size)
             stack = stack.map { frame.composited(over: $0) } ?? frame
         }
         return stack
@@ -1453,7 +1604,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         cloneCountdown = nil
         cloneCapturing = false
         cloneCaptureStart = nil
-        cloneWriter?.cancel()
+        if let writer = cloneWriter {
+            // After the frames still being saved on the clone queue.
+            cloneQueue.async { writer.cancel() }
+        }
         cloneWriter = nil
     }
 

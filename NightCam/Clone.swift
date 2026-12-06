@@ -79,7 +79,7 @@ struct CloneClip {
 /// Records the clone as HEVC with transparency, so a long clip stays small.
 final class CloneWriter {
     private let url: URL
-    private let size: CGSize
+    let size: CGSize
     private let writer: AVAssetWriter
     private let input: AVAssetWriterInput
     private let adaptor: AVAssetWriterInputPixelBufferAdaptor

@@ -189,6 +189,7 @@ struct CameraView: View {
                     Spacer(minLength: 0)
                     if !viewOnly {
                         if showAdjustments {
+                            if showsZoom { zoomSlider.frame(maxWidth: 460) }
                             adjustmentPanel.frame(maxWidth: 640)
                         } else {
                             if showsDepthReadout, !camera.lidar.display.isDepthOnly { depthLegend }
@@ -575,6 +576,7 @@ struct CameraView: View {
     private var controls: some View {
         VStack(spacing: 5) {
             if showAdjustments {
+                if showsZoom { zoomSlider }
                 adjustmentPanel
             } else {
                 if showsDepthReadout, !camera.lidar.display.isDepthOnly { depthLegend }
