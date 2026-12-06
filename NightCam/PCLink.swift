@@ -29,12 +29,20 @@ final class PCLink {
     }
 
     private static let frameInterval = 1.0 / 30
+    /// Frames being drawn or encoded at once. Two lets one encode while the next is prepared.
+    private static let maxInFlight = 2
     private static let startCode: [UInt8] = [0, 0, 0, 1]
 
     private let queue = DispatchQueue(label: "com.nightcam.pclink", qos: .userInitiated)
     private let context: CIContext
-    // The stream is tagged BT.709, like iPhone video, so colors match on the computer.
-    private let colorSpace = CGColorSpace(name: CGColorSpace.itur_709) ?? CGColorSpaceCreateDeviceRGB()
+    /// Drawn like the recording, so the computer shows the same colors as the saved video.
+    private let colorSpace = CaptureMedia.colorSpace
+
+    private enum Frame {
+        case image(CIImage)
+        /// Already drawn by the camera, shared with the preview and the recording.
+        case pixels(CVPixelBuffer)
+    }
 
     // Only touched on `queue`.
     private var listener: Int32 = -1
@@ -50,7 +58,7 @@ final class PCLink {
     // Read from the camera queue, so guarded by the lock.
     private let lock = NSLock()
     private var connected = false
-    private var encoding = false
+    private var inFlight = 0
     private var lastFrame = 0.0
 
     init() {
@@ -104,27 +112,47 @@ final class PCLink {
         }
     }
 
-    /// Called with every preview frame. Frames are skipped while the last one is still being encoded, so
-    /// the stream never holds up the camera.
+    /// Whether NightCam Viewer is connected, so the camera knows to share each drawn frame.
+    var isConnected: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return connected
+    }
+
+    /// Called with every preview frame. Frames are skipped while two are still being encoded, so the stream
+    /// never holds up the camera.
     func offer(_ image: CIImage) {
+        submit(.image(image))
+    }
+
+    /// A frame the camera already drew. A wide one goes to the encoder as it is.
+    func offer(_ pixels: CVPixelBuffer) {
+        submit(.pixels(pixels))
+    }
+
+    private func submit(_ frame: Frame) {
         lock.lock()
         let now = ProcessInfo.processInfo.systemUptime
-        guard connected, !encoding, now - lastFrame >= Self.frameInterval * 0.9 else {
+        guard connected, inFlight < Self.maxInFlight, now - lastFrame >= Self.frameInterval * 0.9 else {
             lock.unlock()
             return
         }
-        encoding = true
+        inFlight += 1
         lastFrame = now
         lock.unlock()
         queue.async { [self] in
-            // When a frame goes to the encoder, its output handler clears `encoding`.
-            guard client >= 0, encode(image, at: now) else {
-                lock.lock()
-                encoding = false
-                lock.unlock()
+            // When a frame goes to the encoder, its output handler counts it as done.
+            guard client >= 0, encode(frame, at: now) else {
+                finishedFrame()
                 return
             }
         }
+    }
+
+    private func finishedFrame() {
+        lock.lock()
+        inFlight = max(0, inFlight - 1)
+        lock.unlock()
     }
 
     func setStatus(_ status: Status) {
@@ -164,7 +192,7 @@ final class PCLink {
     private func dropViewer() {
         lock.lock()
         connected = false
-        encoding = false
+        inFlight = 0
         lock.unlock()
         endSession()
         guard client >= 0 else { return }
@@ -188,7 +216,12 @@ final class PCLink {
         return CGSize(width: width, height: height)
     }
 
-    private func encode(_ image: CIImage, at time: Double) -> Bool {
+    private func encode(_ frame: Frame, at time: Double) -> Bool {
+        let image: CIImage
+        switch frame {
+        case .image(let picture): image = picture
+        case .pixels(let pixels): image = CIImage(cvPixelBuffer: pixels, options: [.colorSpace: colorSpace])
+        }
         let extent = image.extent
         guard !extent.isInfinite, extent.width >= 16, extent.height >= 16 else { return false }
         // An upright frame goes turned a quarter clockwise: hardware encoders and decoders take 4K wide but
@@ -205,17 +238,23 @@ final class PCLink {
             guard startSession(size) else { return false }
             sessionTurned = turned
         }
-        guard let session = session, let pool = VTCompressionSessionGetPixelBufferPool(session) else { return false }
-        var created: CVPixelBuffer?
-        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &created) == kCVReturnSuccess, let buffer = created else {
-            return false
+        guard let session = session else { return false }
+        let buffer: CVPixelBuffer
+        if case .pixels(let pixels) = frame, !turned, size == sourceSize,
+           CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_32BGRA {
+            // Already the right size and way round: no drawing at all.
+            buffer = pixels
+        } else {
+            guard let pool = VTCompressionSessionGetPixelBufferPool(session) else { return false }
+            var created: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &created) == kCVReturnSuccess, let drawn = created else {
+                return false
+            }
+            let placed = source
+                .transformed(by: CGAffineTransform(scaleX: size.width / sourceSize.width, y: size.height / sourceSize.height))
+            context.render(placed, to: drawn, bounds: CGRect(origin: .zero, size: size), colorSpace: colorSpace)
+            buffer = drawn
         }
-        CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
-        CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
-        CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
-        let placed = source
-            .transformed(by: CGAffineTransform(scaleX: size.width / sourceSize.width, y: size.height / sourceSize.height))
-        context.render(placed, to: buffer, bounds: CGRect(origin: .zero, size: size), colorSpace: colorSpace)
 
         let options: CFDictionary? = needsKeyFrame ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary : nil
         let generation = sessionGeneration
@@ -232,13 +271,9 @@ final class PCLink {
     }
 
     private func encoded(_ status: OSStatus, _ sample: CMSampleBuffer?, generation: Int, turned: Bool) {
-        // A frame from a session that was replaced already had `encoding` cleared.
+        // A frame from a session that was replaced was already counted as done.
         guard generation == sessionGeneration else { return }
-        defer {
-            lock.lock()
-            encoding = false
-            lock.unlock()
-        }
+        defer { finishedFrame() }
         guard status == noErr, let sample = sample, client >= 0 else {
             needsKeyFrame = true
             return
@@ -358,7 +393,7 @@ final class PCLink {
         sessionGeneration += 1
         needsKeyFrame = true
         lock.lock()
-        encoding = false
+        inFlight = 0
         lock.unlock()
     }
 

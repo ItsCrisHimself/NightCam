@@ -58,7 +58,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private let depthSmoother = DepthSmoother()
     private var latestDepth: (frame: DepthFrame, time: Double)?
     private var pressureObservation: NSKeyValueObservation?
-    private var pressureThrottled = false
+    /// The frame rate the camera was slowed to because the phone is warm.
+    private var pressureFrameRate: Int32?
     private var configureGeneration = 0
     private var lidarFramesArrived = false
     private var lidarRestarted = false
@@ -84,6 +85,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var exposureTurn = DeviceTurn.portrait
     private var appliedTurn = DeviceTurn.portrait
     private var uprightPool: (pool: CVPixelBufferPool, size: CGSize)?
+    /// While recording or streaming, each finished frame is drawn here once and shared.
+    private let drawQueue = DispatchQueue(label: "com.nightcam.draw", qos: .userInitiated)
+    private var drawPool: (pool: CVPixelBufferPool, size: CGSize)?
+    private var drawnFrame: DrawnFrame?
     private var cloneSettings = CloneSettings()
     private var cloneCountdown: DispatchSourceTimer?
     private var cloneCapturing = false
@@ -152,6 +157,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 if activity.isExposing { endExposure(save: false) }
                 stopClonePrompts()
                 if session.isRunning { session.stopRunning() }
+                drawnFrame = nil
                 frames.store(nil)
                 liveMatte = nil
                 resetDepthReading()
@@ -618,19 +624,89 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
 
     /// `image` is upright and is what gets recorded. The preview turns it to suit the screen.
+    ///
+    /// While recording or streaming to a computer, the frame is drawn once, off the camera queue, and that one
+    /// picture goes to the preview, the recording and the stream, a frame later. Before, each of them drew the
+    /// whole filter again, which held 4K to about 15 fps.
     private func publishFrame(_ image: CIImage, timestamp: CMTime, turn: DeviceTurn = .portrait) {
+        let shared = recording != nil || activity == .startingVideo || pcLink.isConnected
+        if shared, let pixels = drawBuffer(for: image.extent) {
+            let done = DispatchGroup()
+            done.enter()
+            let renderer = context
+            let bounds = image.extent
+            drawQueue.async {
+                renderer.render(image, to: pixels, bounds: bounds, colorSpace: CaptureMedia.colorSpace)
+                done.leave()
+            }
+            let previous = drawnFrame
+            drawnFrame = DrawnFrame(pixels: pixels, done: done, timestamp: timestamp, turn: turn)
+            if let previous = previous { deliver(previous) }
+            return
+        }
+        flushDrawnFrame()
         frames.store(image, turn: turn)
         pcLink.offer(image)
+        record(at: timestamp, size: image.extent.size) { recorder in
+            try recorder.appendVideo(image, at: timestamp, context: context)
+        }
+    }
 
+    private func deliver(_ frame: DrawnFrame) {
+        frame.done.wait()
+        frames.store(CIImage(cvPixelBuffer: frame.pixels, options: [.colorSpace: CaptureMedia.colorSpace]), turn: frame.turn)
+        pcLink.offer(frame.pixels)
+        let size = CGSize(width: CVPixelBufferGetWidth(frame.pixels), height: CVPixelBufferGetHeight(frame.pixels))
+        record(at: frame.timestamp, size: size) { recorder in
+            try recorder.appendVideo(frame.pixels, at: frame.timestamp, context: context)
+        }
+    }
+
+    /// Passes on the frame still being drawn, if any.
+    private func flushDrawnFrame() {
+        guard let frame = drawnFrame else { return }
+        drawnFrame = nil
+        deliver(frame)
+    }
+
+    /// Starts the recording on its first frame, then adds each frame to it.
+    private func record(at timestamp: CMTime, size: CGSize, append: (VideoRecorder) throws -> Void) {
         guard timestamp.isNumeric else { return }
         do {
             if activity == .startingVideo, recording == nil, let settings = audioSettings {
-                recording = try VideoRecorder(size: image.extent.size, firstTime: timestamp, audioSettings: settings)
+                recording = try VideoRecorder(size: size, firstTime: timestamp, audioSettings: settings)
                 startTicket = nil
                 activity = .recording
             }
-            try recording?.appendVideo(image, at: timestamp, context: context)
+            if let recording = recording { try append(recording) }
         } catch { failVideo(error) }
+    }
+
+    private func drawBuffer(for extent: CGRect) -> CVPixelBuffer? {
+        guard !extent.isInfinite, extent.width >= 16, extent.height >= 16 else { return nil }
+        let size = CGSize(width: extent.width.rounded(), height: extent.height.rounded())
+        if drawPool?.size != size {
+            drawPool = nil
+            let attributes: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: Int(size.width),
+                kCVPixelBufferHeightKey as String: Int(size.height),
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+                kCVPixelBufferMetalCompatibilityKey as String: true
+            ]
+            var created: CVPixelBufferPool?
+            guard CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &created) == kCVReturnSuccess,
+                  let pool = created else { return nil }
+            drawPool = (pool, size)
+        }
+        guard let pool = drawPool?.pool else { return nil }
+        // The recording, the stream and the preview each hold a few frames. Past that, frames are drawn as before.
+        let limits = [kCVPixelBufferPoolAllocationThresholdKey as String: 10] as CFDictionary
+        var buffer: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, limits, &buffer) == kCVReturnSuccess else {
+            return nil
+        }
+        return buffer
     }
 
     private func checkCameraPermission() {
@@ -677,6 +753,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         clearClones()
         if session.isRunning { session.stopRunning() }
         input = nil
+        drawnFrame = nil
         frames.store(nil)
         liveMatte = nil
         frameSize = .zero
@@ -736,6 +813,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         guard session.isRunning else { throw CameraFailure.cameraUnavailable }
         if wantsFront { applyZoom(1) }
         else { applyLens(backLens) }
+        if mode != .longExposure, (try? device.lockForConfiguration()) != nil {
+            setSteadyFrameRate(device)
+            device.unlockForConfiguration()
+        }
         if mode == .longExposure, exposureSettings.farFocus { updateFarFocus() }
         activity = .ready
         Diagnostics.step("using \(mode.rawValue) mode (\(wantsFront ? "front" : "back") camera)")
@@ -752,7 +833,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         videoOutput.alwaysDiscardsLateVideoFrames = true
         depthOutput = AVCaptureDepthDataOutput()
         pressureObservation = nil
-        pressureThrottled = false
+        pressureFrameRate = nil
         input = nil
         microphoneInput = nil
         let cameraInput = try AVCaptureDeviceInput(device: device)
@@ -1158,6 +1239,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         if activity == .startingVideo { cancelVideoStart() }
         if activity.isExposing { endExposure(save: false) }
         stopClonePrompts()
+        drawnFrame = nil
         frames.store(nil)
         liveMatte = nil
         resetDepthReading()
@@ -1353,29 +1435,46 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private func relievePressure(on device: AVCaptureDevice) {
         guard device === input?.device, mode != .longExposure else { return }
         let level = device.systemPressureState.level
-        let strained = level == .serious || level == .critical
-        guard strained != pressureThrottled else { return }
-        if strained, !device.activeFormat.videoSupportedFrameRateRanges.contains(where: {
-            $0.minFrameRate <= 15 && $0.maxFrameRate >= 20
+        // A hot phone is slowed a little (24 fps), and more only when it's about to shut the camera off.
+        let slowed: Int32? = level == .critical ? 15 : level == .serious ? 24 : nil
+        guard slowed != pressureFrameRate else { return }
+        if let rate = slowed, !device.activeFormat.videoSupportedFrameRateRanges.contains(where: {
+            $0.minFrameRate <= Double(rate) && $0.maxFrameRate >= Double(rate)
         }) { return }
         do {
             try device.lockForConfiguration()
             defer { device.unlockForConfiguration() }
-            if strained {
-                device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 20)
-                device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 15)
+            if let rate = slowed {
+                device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: rate)
+                device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: rate)
             } else {
-                device.activeVideoMinFrameDuration = .invalid
-                device.activeVideoMaxFrameDuration = .invalid
-                if mode == .lidar, device.position == .back, device.activeFormat.videoSupportedFrameRateRanges.contains(where: {
-                    $0.minFrameRate <= 30 && $0.maxFrameRate >= 30
-                }) {
-                    device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
-                }
+                setSteadyFrameRate(device)
             }
-            pressureThrottled = strained
-            Diagnostics.step(strained ? "slowing the camera because the phone is warm" : "restoring the camera frame rate")
+            pressureFrameRate = slowed
+            if let rate = slowed {
+                Diagnostics.step("slowing the camera to \(rate) fps because the phone is warm")
+                emit(.notice("Phone is hot, so the camera slowed to \(rate) fps. Let it cool to get 30 back.", isError: false))
+            } else {
+                Diagnostics.step("restoring the camera frame rate")
+                emit(.notice("Phone cooled down. Back to 30 fps.", isError: false))
+            }
         } catch { report(error) }
+    }
+
+    /// Video stays at 30 fps and gets grainier in dim light instead of slowing down. Back LiDAR asks for 30.
+    /// Other modes let the camera choose. Call with the device locked.
+    private func setSteadyFrameRate(_ device: AVCaptureDevice) {
+        device.activeVideoMinFrameDuration = .invalid
+        device.activeVideoMaxFrameDuration = .invalid
+        guard device.activeFormat.videoSupportedFrameRateRanges.contains(where: {
+            $0.minFrameRate <= 30 && $0.maxFrameRate >= 30
+        }) else { return }
+        if mode == .video {
+            device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+            device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
+        } else if mode == .lidar, device.position == .back {
+            device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+        }
     }
 
     private func resetTorsoTracking() {
@@ -1419,4 +1518,12 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private func emit(_ event: CameraEvent) {
         DispatchQueue.main.async { [weak self] in self?.onEvent?(event) }
     }
+}
+
+/// A finished frame being drawn on the draw queue, passed on when the next one arrives.
+private struct DrawnFrame {
+    let pixels: CVPixelBuffer
+    let done: DispatchGroup
+    let timestamp: CMTime
+    let turn: DeviceTurn
 }

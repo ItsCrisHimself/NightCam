@@ -117,6 +117,23 @@ final class VideoRecorder {
         lastVideo = time
     }
 
+    /// A frame that's already drawn at the recording's size goes in as it is.
+    func appendVideo(_ pixels: CVPixelBuffer, at time: CMTime, context: CIContext) throws {
+        guard CVPixelBufferGetWidth(pixels) == Int(bounds.width), CVPixelBufferGetHeight(pixels) == Int(bounds.height),
+              CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_32BGRA else {
+            let image = CIImage(cvPixelBuffer: pixels, options: [.colorSpace: CaptureMedia.colorSpace])
+            try appendVideo(image, at: time, context: context)
+            return
+        }
+        try checkStatus()
+        guard time.isNumeric, time >= start, !lastVideo.isValid || time > lastVideo,
+              video.isReadyForMoreMediaData else { return }
+        guard adaptor.append(pixels, withPresentationTime: time) else {
+            throw writer.error ?? CameraFailure.videoWriting
+        }
+        lastVideo = time
+    }
+
     func appendAudio(_ buffer: CMSampleBuffer) throws {
         try checkStatus()
         let time = CMSampleBufferGetPresentationTimeStamp(buffer)
