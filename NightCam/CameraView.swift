@@ -37,7 +37,7 @@ final class CameraModel: ObservableObject {
         didSet { engine.setClone(clone) }
     }
     @Published private(set) var cloneStatus = CloneStatus.none
-    /// Which way the phone is standing, so on-screen text can face the right way when it's sideways.
+    /// Which way the phone is standing. The whole app turns to match.
     @Published private(set) var turn = DeviceTurn.portrait
     private let tilt = TiltWatcher()
 
@@ -63,6 +63,7 @@ final class CameraModel: ObservableObject {
         tilt.onChange = { [weak self] turn in
             self?.turn = turn
             self?.engine.setTurn(turn)
+            InterfaceRotation.follow(turn)
         }
         tilt.start()
     }
@@ -226,7 +227,8 @@ struct CameraView: View {
         GeometryReader { geometry in
             ZStack {
                 Color.black
-                MetalPreview(device: camera.engine.metalDevice, frames: camera.engine.frames, framing: framing)
+                MetalPreview(device: camera.engine.metalDevice, frames: camera.engine.frames, framing: framing,
+                             onCaptureButton: { camera.engine.shutter() })
                     .accessibilityHidden(true)
                 Color.clear
                     .contentShape(Rectangle())
@@ -266,24 +268,31 @@ struct CameraView: View {
         .clipped()
     }
 
-    // Sideways, the frame is turned for recording, so the portrait guides wouldn't line up. The waist and
-    // abs follow your hips instead.
-    private var sidewaysVideo: Bool { camera.mode == .video && camera.turn.isSideways }
+    // Sideways, the waist and abs follow your hips with their size converted, so the portrait guides
+    // wouldn't line up and are hidden.
+    private var sidewaysBody: Bool { camera.mode.supportsReshape && camera.turn.isSideways }
+
+    /// The camera reports a portrait frame; a sideways screen shows it turned.
+    private func shownFrameSize(in viewSize: CGSize) -> CGSize {
+        let size = camera.frameSize
+        guard viewSize.width > viewSize.height, size.width < size.height else { return size }
+        return CGSize(width: size.height, height: size.width)
+    }
 
     private var showsManualGuide: Bool {
-        !viewOnly && !sidewaysVideo && canEditEffects && camera.mode.supportsReshape && camera.reshape.mode == .manual
+        !viewOnly && !sidewaysBody && canEditEffects && camera.mode.supportsReshape && camera.reshape.mode == .manual
             && (camera.reshape.strength > 0 || showAdjustments && activeControl?.isWaist == true)
             && (!camera.reshape.isFollowingHips || camera.followedWaist != nil)
     }
 
     // Only while editing the abs, so the guide doesn't sit over your stomach while you pose.
     private var showsAbsGuide: Bool {
-        !viewOnly && !sidewaysVideo && canEditEffects && camera.mode.supportsReshape && showAdjustments
+        !viewOnly && !sidewaysBody && canEditEffects && camera.mode.supportsReshape && showAdjustments
             && activeControl?.isAbs == true && (!camera.absSettings.isFollowingHips || camera.followedAbs != nil)
     }
 
     private func absGuide(in viewSize: CGSize) -> some View {
-        let frame = framing.imageFrame(imageSize: camera.frameSize, viewSize: viewSize)
+        let frame = framing.imageFrame(imageSize: shownFrameSize(in: viewSize), viewSize: viewSize)
         let follows = camera.absSettings.isFollowingHips
         let guide = camera.absSettings.guide(in: frame, following: follows ? camera.followedAbs : nil)
         let center = CGPoint(x: guide.midX, y: guide.midY)
@@ -336,7 +345,7 @@ struct CameraView: View {
     }
 
     private var alignmentHint: String? {
-        if sidewaysVideo, !viewOnly, showAdjustments, activeControl?.isWaist == true || activeControl?.isAbs == true {
+        if sidewaysBody, !viewOnly, showAdjustments, activeControl?.isWaist == true || activeControl?.isAbs == true {
             return "Phone sideways: the waist and abs follow your hips"
         }
         if showsAbsGuide {
@@ -358,7 +367,7 @@ struct CameraView: View {
     }
 
     private func manualGuide(in viewSize: CGSize) -> some View {
-        let frame = framing.imageFrame(imageSize: camera.frameSize, viewSize: viewSize)
+        let frame = framing.imageFrame(imageSize: shownFrameSize(in: viewSize), viewSize: viewSize)
         let follows = camera.reshape.isFollowingHips
         let guide = camera.reshape.manual.guide(in: frame, following: follows ? camera.followedWaist : nil)
         let center = CGPoint(x: guide.midX, y: guide.midY)
@@ -997,7 +1006,7 @@ struct CameraView: View {
         }
     }
 
-    // Big enough to read from where you stand, and turned to face you when the phone is sideways.
+    // Big enough to read from where you stand.
     @ViewBuilder private var cloneOverlay: some View {
         switch camera.cloneStatus {
         case let .countdown(seconds):
@@ -1014,7 +1023,6 @@ struct CameraView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
             .background(.black.opacity(0.75), in: Capsule())
-            .rotationEffect(uprightAngle)
         case .none, .ready:
             EmptyView()
         }
@@ -1030,16 +1038,7 @@ struct CameraView: View {
         }
         .foregroundStyle(color)
         .shadow(color: .black.opacity(0.85), radius: 8)
-        .rotationEffect(uprightAngle)
         .accessibilityElement(children: .combine)
-    }
-
-    private var uprightAngle: Angle {
-        switch camera.turn {
-        case .portrait: return .zero
-        case .topLeft: return .degrees(90)
-        case .topRight: return .degrees(-90)
-        }
     }
 
     private var lidarPhotoButton: some View {
@@ -1189,8 +1188,10 @@ struct CameraView: View {
     private func placeFocus(at point: CGPoint, in size: CGSize) {
         guard camera.activity == .ready || camera.activity == .recording else { return }
         if camera.mode == .longExposure, camera.exposure.farFocus, camera.info.supportsFarFocus { return }
-        guard framing.imageFrame(imageSize: camera.frameSize, viewSize: size).contains(point) else { return }
-        camera.engine.focus(at: imagePoint(at: point, in: size))
+        guard framing.imageFrame(imageSize: shownFrameSize(in: size), viewSize: size).contains(point) else { return }
+        // The focus point is set in portrait camera coordinates.
+        let screen = size.width > size.height ? camera.turn : .portrait
+        camera.engine.focus(at: screen.portraitPoint(imagePoint(at: point, in: size)))
         focusPoint = point
         let token = UUID()
         focusToken = token
@@ -1200,7 +1201,7 @@ struct CameraView: View {
     }
 
     private func imagePoint(at point: CGPoint, in size: CGSize) -> CGPoint {
-        let frame = framing.imageFrame(imageSize: camera.frameSize, viewSize: size)
+        let frame = framing.imageFrame(imageSize: shownFrameSize(in: size), viewSize: size)
         guard frame.width > 0, frame.height > 0 else { return CGPoint(x: 0.5, y: 0.5) }
         return CGPoint(x: min(1, max(0, (point.x - frame.minX) / frame.width)),
                        y: min(1, max(0, (point.y - frame.minY) / frame.height)))

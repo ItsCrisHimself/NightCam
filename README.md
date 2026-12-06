@@ -64,7 +64,11 @@ Press record when you're ready. Recording also counts down (**Clone delay**: 5, 
 
 The waist and abs edits on your clone are kept from when you recorded it, and on the live you they follow your hips. Any filter is applied once to the whole picture, so you and your clone match. Don't touch the phone or change the lens between recording the clone and recording the video, and keep the lighting the same. Tap the two-person button again to record a new clone or remove it. The shutter cancels a countdown.
 
-When the phone is sideways in Video, the saved video is landscape. The waist and abs follow your hips and their guides are hidden. Photo still saves portrait photos.
+## Sideways and remote shutter
+
+Turn the phone sideways and the whole app turns with it, even with rotation lock on, so screen mirroring to a TV shows a wide picture. Photos, videos, LiDAR, and long exposures are saved landscape. While sideways, the waist and abs follow your hips and their guides are hidden. Keep the phone still while recording; the picture keeps the way it started.
+
+The volume buttons and a Bluetooth selfie remote work as the shutter, like in the Camera app: press to take a photo, start a recording, or stop it. This needs iOS 17.2 or later.
 
 ## If NightCam closes unexpectedly
 

@@ -74,6 +74,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var exposureSettings = LongExposureSettings()
     private var exposure: ExposureRun?
     private var requestedTurn = DeviceTurn.portrait
+    private var exposureTurn = DeviceTurn.portrait
     private var appliedTurn = DeviceTurn.portrait
     private var uprightPool: (pool: CVPixelBufferPool, size: CGSize)?
     private var cloneSettings = CloneSettings()
@@ -386,8 +387,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             }
         }
         // Sideways, the waist and abs follow your hips and keep the size they had on your body.
-        let body = turn.isSideways ? sidewaysReshape(for: source.extent.size) : reshape
-        let sixPack = turn.isSideways ? sidewaysAbs(for: source.extent.size) : absSettings
+        let body = turn.isSideways ? reshape.turnedSideways(for: source.extent.size) : reshape
+        let sixPack = turn.isSideways ? absSettings.turnedSideways(for: source.extent.size) : absSettings
         // One hip follower serves both the waist target and the abs.
         let followsWaist = mode.supportsReshape && body.isFollowingHips
         let followsAbs = mode.supportsReshape && sixPack.isFollowingHips
@@ -461,10 +462,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         return TorsoWarp.applyManual(to: image, settings: settings, following: center, visibility: hips.visibility) ?? image
     }
 
-    /// Only Video turns sideways: photos come from the photo output, which stays portrait. The turn holds
-    /// while recording or capturing a clone, so every frame of a file has the same size.
+    /// Photo, Video and LiDAR turn their frames upright when the phone is sideways. The turn holds while
+    /// recording or capturing a clone, so every frame of a file has the same size.
     private func frameTurn() -> DeviceTurn {
-        guard mode == .video else { return .portrait }
+        guard mode != .longExposure else { return .portrait }
         if recording == nil, activity != .startingVideo, !cloneCapturing, appliedTurn != requestedTurn {
             appliedTurn = requestedTurn
             resetTorsoTracking()
@@ -494,30 +495,6 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
               let pixels = buffer else { return nil }
         context.render(upright, to: pixels, bounds: CGRect(origin: .zero, size: size), colorSpace: CaptureMedia.colorSpace)
         return (CIImage(cvPixelBuffer: pixels, options: [.colorSpace: CaptureMedia.colorSpace]), pixels)
-    }
-
-    // Frame fractions stretch when the frame turns wide, so sizes are converted to keep the same size on
-    // your body. Positions come from your hips.
-    private func sidewaysReshape(for size: CGSize) -> TorsoReshapeSettings {
-        var body = reshape
-        guard body.mode == .manual, size.width > 0 else { return body }
-        let ratio = size.height / size.width
-        body.manual.followHips = true
-        body.manual.width *= Double(ratio)
-        body.manual.height /= Double(ratio)
-        body.manual.followOffset = CGPoint(x: body.manual.followOffset.x * ratio, y: body.manual.followOffset.y / ratio)
-        return body
-    }
-
-    private func sidewaysAbs(for size: CGSize) -> AbsSettings {
-        var sixPack = absSettings
-        guard size.width > 0 else { return sixPack }
-        let ratio = size.height / size.width
-        sixPack.followHips = true
-        sixPack.width *= Double(ratio)
-        sixPack.height /= Double(ratio)
-        sixPack.followOffset = CGPoint(x: sixPack.followOffset.x * ratio, y: sixPack.followOffset.y / ratio)
-        return sixPack
     }
 
     func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
@@ -550,6 +527,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             return
         }
         lidarFramesArrived = true
+        let turn = frameTurn()
         let source = CIImage(cvPixelBuffer: pixels)
         let portrait = source.extent.width > source.extent.height ? source.oriented(.right) : source
         let bounds = portrait.extent
@@ -569,14 +547,14 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             let base = look.apply(to: cameraImage, personMatte: matte, grainPhase: grainPhase(at: timestamp))
             let rendered = depth.map { lidarBodyEffects.render($0, video: base, person: matte, settings: lidar, at: now) } ?? base
             updateFrameSize(cameraImage.extent.size)
-            publishFrame(front ? mirrored(rendered) : rendered, timestamp: timestamp)
+            publishFrame(turn.upright(front ? mirrored(rendered) : rendered), timestamp: timestamp, turn: turn)
             return
         }
         guard let depth = depth else {
             if now - lastDepthFrame > 0.6 { depthReading = .waiting }
             if now - lastDepthFrame > 1 {
                 updateFrameSize(cameraImage.extent.size)
-                publishFrame(front ? mirrored(cameraImage) : cameraImage, timestamp: timestamp)
+                publishFrame(turn.upright(front ? mirrored(cameraImage) : cameraImage), timestamp: timestamp, turn: turn)
             }
             return
         }
@@ -589,7 +567,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             depthReading = rendered.reading
         }
         updateFrameSize(cameraImage.extent.size)
-        publishFrame(front ? mirrored(rendered.image) : rendered.image, timestamp: timestamp)
+        publishFrame(turn.upright(front ? mirrored(rendered.image) : rendered.image), timestamp: timestamp, turn: turn)
     }
 
     // The front depth camera is captured unmirrored so depth and color stay aligned, then flipped for a selfie view.
@@ -626,9 +604,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         timestamp.isNumeric ? floor(timestamp.seconds.truncatingRemainder(dividingBy: 60) * 120) : 0
     }
 
-    /// `image` is upright and is what gets recorded; the screen shows it turned back to portrait.
+    /// `image` is upright and is what gets recorded. The preview turns it to suit the screen.
     private func publishFrame(_ image: CIImage, timestamp: CMTime, turn: DeviceTurn = .portrait) {
-        frames.store(turn.onScreen(image))
+        frames.store(image, turn: turn)
 
         guard timestamp.isNumeric else { return }
         do {
@@ -870,33 +848,40 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         let captureReshape = reshape
         let captureAbs = mode.supportsReshape ? absSettings : AbsSettings()
         let reference = captureReshape.isTracking ? torsoTracker.captureReference : nil
-        let hipReference = captureReshape.isFollowingHips || captureAbs.isFollowingHips ? hipFollower.captureReference : nil
+        let captureTurn = appliedTurn
+        let hipReference = captureTurn.isSideways || captureReshape.isFollowingHips || captureAbs.isFollowingHips
+            ? hipFollower.captureReference : nil
         let capture = PhotoCapture { [weak self] result in
             guard let self = self else { return }
             self.queue.async { self.photoCapture = nil }
             self.exportQueue.async {
                 do {
                     let data = try result.get()
-                    if captureLook.isNeutral, captureReshape.strength == 0, captureAbs.strength == 0 {
+                    let sideways = captureTurn.isSideways
+                    if !sideways, captureLook.isNeutral, captureReshape.strength == 0, captureAbs.strength == 0 {
                         CaptureMedia.saveJPEG(data) { self.saved("Photo saved", error: $0) }
                         return
                     }
-                    guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
+                    guard let decoded = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
                         throw CameraFailure.photoProcessing
                     }
+                    // A sideways photo is saved upright and wide, like the preview.
+                    let image = captureTurn.upright(decoded)
+                    let photoReshape = sideways ? captureReshape.turnedSideways(for: image.extent.size) : captureReshape
+                    let photoAbs = sideways ? captureAbs.turnedSideways(for: image.extent.size) : captureAbs
                     let reshaped: CIImage?
-                    switch captureReshape.mode {
+                    switch photoReshape.mode {
                     case .manual:
-                        reshaped = captureReshape.isFollowingHips
-                            ? HipFollower.reshapePhoto(image, settings: captureReshape, reference: hipReference)
-                            : TorsoWarp.applyManual(to: image, settings: captureReshape)
+                        reshaped = photoReshape.isFollowingHips
+                            ? HipFollower.reshapePhoto(image, settings: photoReshape, reference: hipReference)
+                            : TorsoWarp.applyManual(to: image, settings: photoReshape)
                     case .tracking:
-                        reshaped = TorsoTracker.reshapePhoto(image, settings: captureReshape, reference: reference)
+                        reshaped = TorsoTracker.reshapePhoto(image, settings: photoReshape, reference: reference)
                     }
-                    let shaped = AbsShading.applyPhoto(reshaped ?? image, settings: captureAbs, reference: hipReference)
-                    let unapplied = captureReshape.strength > 0 && reshaped == nil || captureAbs.strength > 0 && shaped == nil
+                    let shaped = AbsShading.applyPhoto(reshaped ?? image, settings: photoAbs, reference: hipReference)
+                    let unapplied = photoReshape.strength > 0 && reshaped == nil || photoAbs.strength > 0 && shaped == nil
                     let message = unapplied ? "Photo saved without body edits" : "Photo saved"
-                    if reshaped == nil, shaped == nil, captureLook.isNeutral {
+                    if !sideways, reshaped == nil, shaped == nil, captureLook.isNeutral {
                         CaptureMedia.saveJPEG(data) { self.saved(message, error: $0) }
                     } else {
                         CaptureMedia.saveImage(captureLook.applyToStill(shaped ?? reshaped ?? image), context: renderer) {
@@ -1023,6 +1008,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
 
     private func requestExposure() {
+        exposureTurn = requestedTurn
         let run = ExposureRun(settings: exposureSettings, look: look)
         exposure = run
         activity = .preparingExposure
@@ -1144,8 +1130,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         do {
             let snapshot = try accumulator.snapshot(fullResolution: true)
             let renderer = context
-            exportQueue.async { [weak self, look = run.look] in
-                let image = look.applyToStill(snapshot)
+            exportQueue.async { [weak self, look = run.look, turn = exposureTurn] in
+                let image = look.applyToStill(turn.upright(snapshot))
                 CaptureMedia.saveImage(image, context: renderer) { self?.saved("Long exposure saved", error: $0) }
             }
         } catch { noticeAndReturn(error) }

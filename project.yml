@@ -5,8 +5,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: '5.0'
-    MARKETING_VERSION: '3.2'
-    CURRENT_PROJECT_VERSION: '23'
+    MARKETING_VERSION: '3.3'
+    CURRENT_PROJECT_VERSION: '24'
 targets:
   NightCam:
     type: application
@@ -34,6 +34,8 @@ targets:
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
 schemes:
   NightCam:
     build:

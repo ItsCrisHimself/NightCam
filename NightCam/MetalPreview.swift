@@ -1,14 +1,18 @@
 import SwiftUI
 import MetalKit
 import CoreImage
+import AVKit
 
+/// The latest frame, upright as it's recorded, and how it was turned from the portrait camera frame.
 final class PreviewFrames {
     private let lock = NSLock()
     private var image: CIImage?
+    private var turn = DeviceTurn.portrait
 
-    func store(_ image: CIImage?) {
+    func store(_ image: CIImage?, turn: DeviceTurn = .portrait) {
         lock.lock()
         self.image = image
+        self.turn = turn
         lock.unlock()
     }
 
@@ -17,12 +21,24 @@ final class PreviewFrames {
         defer { lock.unlock() }
         return image
     }
+
+    /// The frame turned to suit a screen laid out for `screen`, whichever way it was recorded.
+    func current(for screen: DeviceTurn) -> CIImage? {
+        lock.lock()
+        let image = self.image
+        let turn = self.turn
+        lock.unlock()
+        guard let image = image else { return nil }
+        return turn == screen ? image : screen.upright(turn.onScreen(image))
+    }
 }
 
 struct MetalPreview: UIViewRepresentable {
     let device: MTLDevice?
     let frames: PreviewFrames
     let framing: ViewfinderFraming
+    /// Called when a volume button or a Bluetooth camera remote is pressed.
+    var onCaptureButton: () -> Void = {}
 
     func makeCoordinator() -> Renderer { Renderer(device: device, frames: frames, framing: framing) }
 
@@ -33,13 +49,26 @@ struct MetalPreview: UIViewRepresentable {
         view.preferredFramesPerSecond = 30
         view.clearColor = MTLClearColorMake(0, 0, 0, 1)
         view.delegate = context.coordinator
+        context.coordinator.onCaptureButton = onCaptureButton
+        // Volume buttons and Bluetooth selfie remotes (which press volume up) work the shutter, as in the
+        // Camera app, instead of changing the volume.
+        if #available(iOS 17.2, *) {
+            let coordinator = context.coordinator
+            view.addInteraction(AVCaptureEventInteraction { event in
+                if event.phase == .ended { coordinator.onCaptureButton() }
+            })
+        }
         return view
     }
 
-    func updateUIView(_ view: MTKView, context: Context) { context.coordinator.framing = framing }
+    func updateUIView(_ view: MTKView, context: Context) {
+        context.coordinator.framing = framing
+        context.coordinator.onCaptureButton = onCaptureButton
+    }
 
     final class Renderer: NSObject, MTKViewDelegate {
         var framing: ViewfinderFraming
+        var onCaptureButton: () -> Void = {}
         private let queue: MTLCommandQueue?
         private let context: CIContext?
         private let frames: PreviewFrames
@@ -48,6 +77,7 @@ struct MetalPreview: UIViewRepresentable {
         private var displayedImage: CIImage?
         private var displayedSize: CGSize = .zero
         private var displayedFraming: ViewfinderFraming?
+        private var displayedScreen = DeviceTurn.portrait
 
         init(device: MTLDevice?, frames: PreviewFrames, framing: ViewfinderFraming) {
             queue = device?.makeCommandQueue()
@@ -59,11 +89,13 @@ struct MetalPreview: UIViewRepresentable {
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
         func draw(in view: MTKView) {
-            let image = frames.current()
+            let screen = DeviceTurn(interface: view.window?.windowScene?.interfaceOrientation ?? .portrait)
+            let stored = frames.current()
             let size = view.drawableSize
             let framing = self.framing
             guard size.width > 0, size.height > 0,
-                  image !== displayedImage || size != displayedSize || framing != displayedFraming,
+                  stored !== displayedImage || size != displayedSize || framing != displayedFraming
+                    || screen != displayedScreen,
                   let queue = queue, let context = context, let colorSpace = colorSpace,
                   available.wait(timeout: .now()) == .success else { return }
             guard let drawable = view.currentDrawable, let buffer = queue.makeCommandBuffer() else {
@@ -73,7 +105,7 @@ struct MetalPreview: UIViewRepresentable {
 
             let bounds = CGRect(origin: .zero, size: size)
             let black = CIImage(color: .black).cropped(to: bounds)
-            if let image = image {
+            if let image = frames.current(for: screen) {
                 let frame = framing.imageFrame(imageSize: image.extent.size, viewSize: size)
                 let scale = frame.width / image.extent.width
                 let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
@@ -86,11 +118,12 @@ struct MetalPreview: UIViewRepresentable {
                 context.render(black, to: drawable.texture, commandBuffer: buffer,
                                bounds: bounds, colorSpace: colorSpace)
             }
-            displayedImage = image
+            displayedImage = stored
             displayedSize = size
             displayedFraming = framing
-            buffer.addCompletedHandler { [available, image] _ in
-                withExtendedLifetime(image) {
+            displayedScreen = screen
+            buffer.addCompletedHandler { [available, stored] _ in
+                withExtendedLifetime(stored) {
                     _ = available.signal()
                 }
             }
