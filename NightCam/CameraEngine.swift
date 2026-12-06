@@ -87,8 +87,14 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var uprightPool: (pool: CVPixelBufferPool, size: CGSize)?
     /// While recording or streaming, each finished frame is drawn here once and shared.
     private let drawQueue = DispatchQueue(label: "com.nightcam.draw", qos: .userInitiated)
+    /// Its own context, so drawing there never shares Core Image's locks with the camera queue's drawing.
+    private lazy var drawContext = metalDevice.map { CIContext(mtlDevice: $0, options: [.cacheIntermediates: false]) }
+        ?? CIContext(options: [.cacheIntermediates: false])
     private var drawPool: (pool: CVPixelBufferPool, size: CGSize)?
     private var drawnFrame: DrawnFrame?
+    /// Set if a shared frame ever stalls. Frames are then drawn the old way for the rest of the session, so the
+    /// camera can never get stuck waiting.
+    private var sharingStalled = false
     private var cloneSettings = CloneSettings()
     private var cloneCountdown: DispatchSourceTimer?
     private var cloneCapturing = false
@@ -629,11 +635,11 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     /// picture goes to the preview, the recording and the stream, a frame later. Before, each of them drew the
     /// whole filter again, which held 4K to about 15 fps.
     private func publishFrame(_ image: CIImage, timestamp: CMTime, turn: DeviceTurn = .portrait) {
-        let shared = recording != nil || activity == .startingVideo || pcLink.isConnected
+        let shared = !sharingStalled && (recording != nil || activity == .startingVideo || pcLink.isConnected)
         if shared, let pixels = drawBuffer(for: image.extent) {
             let done = DispatchGroup()
             done.enter()
-            let renderer = context
+            let renderer = drawContext
             let bounds = image.extent
             drawQueue.async {
                 renderer.render(image, to: pixels, bounds: bounds, colorSpace: CaptureMedia.colorSpace)
@@ -653,7 +659,14 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
 
     private func deliver(_ frame: DrawnFrame) {
-        frame.done.wait()
+        // Never hold the camera for long. A first draw of a new filter can take a moment; anything past this
+        // drops the frame and goes back to drawing frames the old way.
+        guard frame.done.wait(timeout: .now() + 1.5) == .success else {
+            sharingStalled = true
+            drawnFrame = nil
+            Diagnostics.step("shared frame drawing stalled; drawing frames separately")
+            return
+        }
         frames.store(CIImage(cvPixelBuffer: frame.pixels, options: [.colorSpace: CaptureMedia.colorSpace]), turn: frame.turn)
         pcLink.offer(frame.pixels)
         let size = CGSize(width: CVPixelBufferGetWidth(frame.pixels), height: CVPixelBufferGetHeight(frame.pixels))

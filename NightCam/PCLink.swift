@@ -133,6 +133,8 @@ final class PCLink {
     private func submit(_ frame: Frame) {
         lock.lock()
         let now = ProcessInfo.processInfo.systemUptime
+        // If the encoder ever stops answering, start over rather than freeze the stream.
+        if inFlight >= Self.maxInFlight, now - lastFrame > 1.5 { inFlight = 0 }
         guard connected, inFlight < Self.maxInFlight, now - lastFrame >= Self.frameInterval * 0.9 else {
             lock.unlock()
             return
