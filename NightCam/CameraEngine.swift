@@ -473,9 +473,14 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             hips = hipFollower.update(analysis, aspect: Double(source.extent.height / source.extent.width),
                                       preferred: CGPoint(x: body.manual.center.x, y: body.manual.center.y + 0.035))
         }
-        let shaped = mode.supportsReshape && body.strength > 0 ? reshapeManually(source, hips: hips, settings: body) : source
-        let matte = personMatte(for: look, image: shaped, pixels: shaped === source ? analysis : nil,
-                                required: cloning || retouching)
+        let warp = mode.supportsReshape && body.strength > 0 ? waistWarp(hips: hips, settings: body) : nil
+        let shaped = warp.flatMap { $0(source) } ?? source
+        // Vision finds you in the same small camera picture every frame (switching between sizes stalled it),
+        // and the waist edit is applied to what it found, so the matte still fits the edited you.
+        var matte = personMatte(for: look, image: source, pixels: analysis, required: cloning || retouching)
+        if let warp = warp, let found = matte, let warped = warp(found.image) {
+            matte = PersonMatteFrame(image: warped, pixels: found.pixels)
+        }
         // Clear skin and body hair come before the clone and the filter, so both of you get them under any filter.
         let retouched = retouching
             ? Retouch.apply(retouch, to: shaped, matte: matte,
@@ -503,21 +508,27 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                      timestamp: timestamp, turn: turn)
     }
 
-    private func reshapeManually(_ image: CIImage, hips: HipFollower.Update?, settings: TorsoReshapeSettings) -> CIImage {
+    /// The waist edit for this frame, applied the same way to the picture and to the person matte. Nil when
+    /// there's nothing to change.
+    private func waistWarp(hips: HipFollower.Update?, settings: TorsoReshapeSettings) -> ((CIImage) -> CIImage?)? {
         guard settings.isFollowingHips else {
-            let result = TorsoWarp.applyManual(to: image, settings: settings)
-            torsoTracking = result == nil ? .unavailable : .off
-            return result ?? image
+            guard TorsoWarp.isManualAvailable else {
+                torsoTracking = .unavailable
+                return nil
+            }
+            torsoTracking = .off
+            return { TorsoWarp.applyManual(to: $0, settings: settings) }
         }
         guard TorsoWarp.isManualAvailable, let hips = hips else {
             torsoTracking = .unavailable
-            return image
+            return nil
         }
         let center = hips.anchor?.target(offset: settings.manual.followOffset)
         setFollowedWaist(center)
         torsoTracking = hips.status
-        guard let center = center else { return image }
-        return TorsoWarp.applyManual(to: image, settings: settings, following: center, visibility: hips.visibility) ?? image
+        guard let center = center else { return nil }
+        let visibility = hips.visibility
+        return { TorsoWarp.applyManual(to: $0, settings: settings, following: center, visibility: visibility) }
     }
 
     /// Photo, Video and LiDAR turn their frames upright when the phone is sideways. The turn holds while

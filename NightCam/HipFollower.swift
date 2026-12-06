@@ -13,67 +13,70 @@ struct HipAnchor {
     }
 }
 
-// Vision is run serially, away from the capture and rendering queue.
+/// Finds your hips with Vision's body pose, one look at a time, away from the camera queue. Positions are
+/// fractions of the frame with the origin at the top left.
 private final class HipLocator {
+    private struct Joint {
+        let position: SIMD2<Double>
+        let confidence: Double
+    }
+
+    private struct Body {
+        let joints: [VNHumanBodyPoseObservation.JointName: Joint]
+
+        func joint(_ name: VNHumanBodyPoseObservation.JointName, _ minimum: Double) -> Joint? {
+            guard let joint = joints[name], joint.confidence >= minimum else { return nil }
+            return joint
+        }
+
+        /// The middle of a left and a right joint, when both are seen.
+        func pair(_ first: VNHumanBodyPoseObservation.JointName, _ second: VNHumanBodyPoseObservation.JointName,
+                  _ minimum: Double) -> Joint? {
+            guard let one = joint(first, minimum), let other = joint(second, minimum) else { return nil }
+            return Joint(position: (one.position + other.position) * 0.5, confidence: min(one.confidence, other.confidence))
+        }
+    }
+
+    /// Ways of placing the hip center.
+    private enum Estimate {
+        case hips, root, leftHip, rightHip, legs
+    }
+
     private let pose = VNDetectHumanBodyPoseRequest()
+    /// Where you were last seen, with room to move. Vision looks there first, so you fill more of what it
+    /// sees, which finds you far more surely from across the room and at the edges of the picture.
+    private var focus: CGRect?
+    /// How far each fallback sits from the true hip center, learned while both hips are seen, so switching
+    /// between them doesn't make the waist jump sideways.
+    private var corrections = [Estimate: SIMD2<Double>]()
+    /// The waist's height above the hips, learned slowly: lifting an arm moves the shoulders, not the waist.
+    private var lift: Double?
+    private var liftMisses = 0
     private var seed: (pixels: CVPixelBuffer, anchor: HipAnchor, time: Double)?
     private var motion: (handler: VNSequenceRequestHandler, request: VNTrackObjectRequest)?
 
     func reset() {
+        focus = nil
+        corrections = [:]
+        lift = nil
+        liftMisses = 0
         seed = nil
         motion = nil
     }
 
-    func locate(in handler: VNImageRequestHandler, aspect: Double, near preferred: SIMD2<Double>,
-                previous: HipAnchor?) -> HipAnchor? {
-        guard (try? handler.perform([pose])) != nil else { return nil }
-        var best: HipAnchor?
-        var bestScore = -Double.infinity
-        for observation in pose.results ?? [] {
-            guard let points = try? observation.recognizedPoints(.torso) else { continue }
-            func point(_ name: VNHumanBodyPoseObservation.JointName, minimum: Float) -> VNRecognizedPoint? {
-                guard let joint = points[name], joint.confidence >= minimum,
-                      (0...1).contains(joint.location.x), (0...1).contains(joint.location.y) else { return nil }
-                return joint
-            }
-            let left = point(.leftHip, minimum: 0.22)
-            let right = point(.rightHip, minimum: 0.22)
-            let root = point(.root, minimum: 0.24)
-            let joint: SIMD2<Double>
-            let confidence: Double
-            if let left = left, let right = right,
-               simd_distance(Self.position(left), Self.position(right)) < 0.35 {
-                joint = (Self.position(left) + Self.position(right)) * 0.5
-                confidence = Double(min(left.confidence, right.confidence)) + 0.12
-            } else if let root = root {
-                joint = Self.position(root)
-                confidence = Double(root.confidence) + 0.07
-            } else if let visible = [left, right].compactMap({ $0 }).max(by: { $0.confidence < $1.confidence }),
-                      visible.confidence >= 0.32 {
-                joint = Self.position(visible)
-                confidence = Double(visible.confidence)
-            } else { continue }
-
-            let distance = simd_distance(joint, preferred)
-            guard previous == nil || distance < 0.23 else { continue }
-            let shoulders = [point(.leftShoulder, minimum: 0.23), point(.rightShoulder, minimum: 0.23)].compactMap { $0 }
-            let shoulderY: Double? = shoulders.isEmpty ? point(.neck, minimum: 0.25).map { Self.position($0).y }
-                : shoulders.map { Self.position($0).y }.reduce(0, +) / Double(shoulders.count)
-            let trunk = shoulderY.map { joint.y - $0 } ?? 0
-            let lift = (0.085...0.62).contains(trunk) ? min(0.12, trunk * 0.20) : previous?.waistLift ?? 0.035
-            let score = confidence - distance * (previous == nil ? 1.45 : 3.4)
-            if score > bestScore {
-                best = HipAnchor(joint: joint, waistLift: lift, aspect: aspect)
-                bestScore = score
-            }
+    /// `previous` is where you were last found, when that was recent.
+    func locate(in image: CIImage, aspect: Double, near preferred: SIMD2<Double>, previous: HipAnchor?) -> HipAnchor? {
+        if let region = focus,
+           let anchor = choose(bodies(in: image, region: region), aspect: aspect, near: preferred, previous: previous) {
+            return anchor
         }
-        return best
+        focus = nil
+        return choose(bodies(in: image, region: nil), aspect: aspect, near: preferred, previous: previous)
     }
 
     func update(_ pixels: CVPixelBuffer, aspect: Double, near preferred: SIMD2<Double>,
                 previous: HipAnchor?, at time: Double) -> HipAnchor? {
-        let handler = VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .up)
-        if let anchor = locate(in: handler, aspect: aspect, near: preferred, previous: previous) {
+        if let anchor = locate(in: CIImage(cvPixelBuffer: pixels), aspect: aspect, near: preferred, previous: previous) {
             seed = (pixels, anchor, time)
             motion = nil
             return anchor
@@ -81,7 +84,8 @@ private final class HipLocator {
 
         // Follow a small patch around the last hip during short gaps in the joint observations.
         guard let seed = seed, time - seed.time <= 0.60, abs(seed.anchor.aspect - aspect) < 0.04 else {
-            reset()
+            self.seed = nil
+            motion = nil
             return nil
         }
         if motion == nil {
@@ -112,8 +116,174 @@ private final class HipLocator {
         return anchor
     }
 
-    private static func position(_ joint: VNRecognizedPoint) -> SIMD2<Double> {
-        SIMD2(Double(joint.location.x), 1 - Double(joint.location.y))
+    /// Every body Vision finds in `region` (fractions of the frame, top-left origin), or in the whole picture.
+    private func bodies(in image: CIImage, region: CGRect?) -> [Body] {
+        let extent = image.extent
+        guard !extent.isInfinite, extent.width >= 32, extent.height >= 32 else { return [] }
+        var area = extent
+        if let region = region {
+            area = CGRect(x: extent.minX + region.minX * extent.width,
+                          y: extent.maxY - region.maxY * extent.height,
+                          width: region.width * extent.width,
+                          height: region.height * extent.height).integral.intersection(extent)
+            guard area.width >= 32, area.height >= 32 else { return [] }
+        }
+        let crop = image.cropped(to: area).transformed(by: CGAffineTransform(translationX: -area.minX, y: -area.minY))
+        guard (try? VNImageRequestHandler(ciImage: crop, orientation: .up).perform([pose])) != nil else { return [] }
+        // The searched area as fractions of the frame, top-left origin.
+        let left = Double((area.minX - extent.minX) / extent.width)
+        let top = Double((extent.maxY - area.maxY) / extent.height)
+        let width = Double(area.width / extent.width)
+        let height = Double(area.height / extent.height)
+        var found = [Body]()
+        for observation in pose.results ?? [] {
+            guard let points = try? observation.recognizedPoints(.all) else { continue }
+            var joints = [VNHumanBodyPoseObservation.JointName: Joint]()
+            for (name, point) in points where point.confidence >= 0.1 {
+                let x = Double(point.location.x)
+                let y = Double(point.location.y)
+                guard (0...1).contains(x), (0...1).contains(y) else { continue }
+                joints[name] = Joint(position: SIMD2(left + x * width, top + (1 - y) * height),
+                                     confidence: Double(point.confidence))
+            }
+            if !joints.isEmpty { found.append(Body(joints: joints)) }
+        }
+        return found
+    }
+
+    private func choose(_ bodies: [Body], aspect: Double, near preferred: SIMD2<Double>,
+                        previous: HipAnchor?) -> HipAnchor? {
+        var options = [(body: Body, found: [Estimate: Joint], hip: Joint)]()
+        for body in bodies {
+            let found = estimates(of: body)
+            if let hip = hipCenter(from: found) { options.append((body: body, found: found, hip: hip)) }
+        }
+        guard !options.isEmpty else { return nil }
+        // With one person in view there's no one to mix you up with, so you're followed wherever you go and
+        // only a wild jump is doubted. With more people, the one nearest where you were is kept.
+        let reach = previous == nil ? Double.infinity : options.count == 1 ? 0.45 : 0.25
+        var best: (body: Body, found: [Estimate: Joint], hip: Joint)?
+        var bestScore = -Double.infinity
+        for option in options {
+            let distance = simd_distance(option.hip.position, preferred)
+            guard distance < reach else { continue }
+            let score = option.hip.confidence - distance * (previous == nil ? 1.45 : 3.4)
+            if score > bestScore {
+                best = option
+                bestScore = score
+            }
+        }
+        guard let chosen = best else { return nil }
+        learn(from: chosen.found)
+        learnLift(from: chosen.body, hip: chosen.hip.position)
+        focus = Self.focusRegion(around: chosen.body, aspect: aspect)
+        return HipAnchor(joint: chosen.hip.position, waistLift: lift ?? previous?.waistLift ?? 0.035, aspect: aspect)
+    }
+
+    private func estimates(of body: Body) -> [Estimate: Joint] {
+        var found = [Estimate: Joint]()
+        if let left = body.joint(.leftHip, 0.18), let right = body.joint(.rightHip, 0.18),
+           simd_distance(left.position, right.position) < 0.35 {
+            found[.hips] = Joint(position: (left.position + right.position) * 0.5,
+                                 confidence: min(left.confidence, right.confidence) + 0.12)
+        }
+        if let root = body.joint(.root, 0.18) {
+            found[.root] = Joint(position: root.position, confidence: root.confidence + 0.07)
+        }
+        if let left = body.joint(.leftHip, 0.25) { found[.leftHip] = left }
+        if let right = body.joint(.rightHip, 0.25) { found[.rightHip] = right }
+        // From the shoulders and knees: the hips sit a little over halfway down between them.
+        if let top = body.pair(.leftShoulder, .rightShoulder, 0.2) ?? body.joint(.neck, 0.25),
+           let knees = body.pair(.leftKnee, .rightKnee, 0.2), knees.position.y > top.position.y + 0.08 {
+            found[.legs] = Joint(position: top.position + (knees.position - top.position) * 0.54,
+                                 confidence: min(top.confidence, knees.confidence) * 0.85)
+        }
+        return found
+    }
+
+    /// Both hips when they're seen. Otherwise a fallback, moved by what it was last off by, so the waist
+    /// stays put when it takes over.
+    private func hipCenter(from found: [Estimate: Joint]) -> Joint? {
+        if let hips = found[.hips] { return hips }
+        let corrected: [Estimate] = [.root, .leftHip, .rightHip, .legs]
+        for estimate in corrected {
+            if let value = found[estimate], let correction = corrections[estimate] {
+                return Joint(position: value.position + correction, confidence: value.confidence)
+            }
+        }
+        let plain: [Estimate] = [.root, .legs, .leftHip, .rightHip]
+        for estimate in plain {
+            if let value = found[estimate] { return value }
+        }
+        return nil
+    }
+
+    private func learn(from found: [Estimate: Joint]) {
+        guard let truth = found[.hips]?.position else { return }
+        for (estimate, value) in found where estimate != .hips {
+            let error = truth - value.position
+            if let known = corrections[estimate] {
+                corrections[estimate] = known + (error - known) * 0.25
+            } else {
+                corrections[estimate] = error
+            }
+        }
+    }
+
+    private func learnLift(from body: Body, hip: SIMD2<Double>) {
+        let shoulders = [body.joint(.leftShoulder, 0.23), body.joint(.rightShoulder, 0.23)].compactMap { $0 }
+        var top: Double?
+        if !shoulders.isEmpty {
+            var sum = 0.0
+            for shoulder in shoulders { sum += shoulder.position.y }
+            top = sum / Double(shoulders.count)
+        } else if let neck = body.joint(.neck, 0.25) {
+            top = neck.position.y
+        }
+        guard let shoulderY = top else { return }
+        let trunk = hip.y - shoulderY
+        guard (0.085...0.62).contains(trunk) else { return }
+        let measured = min(0.12, trunk * 0.20)
+        guard let current = lift else {
+            lift = measured
+            return
+        }
+        if abs(measured - current) <= current * 0.3 + 0.003 {
+            lift = current + (measured - current) * 0.12
+            liftMisses = 0
+        } else {
+            // A big change that lasts (you walked closer or farther away) is taken; a brief one (an arm up) isn't.
+            liftMisses += 1
+            if liftMisses >= 10 {
+                lift = measured
+                liftMisses = 0
+            }
+        }
+    }
+
+    /// A box around the whole body with room to move, as fractions of the frame (top-left origin). Nil when
+    /// that would be most of the frame anyway. `aspect` is the frame's height over its width.
+    private static func focusRegion(around body: Body, aspect: Double) -> CGRect? {
+        var minX = 1.0
+        var minY = 1.0
+        var maxX = 0.0
+        var maxY = 0.0
+        for joint in body.joints.values where joint.confidence >= 0.15 {
+            minX = min(minX, joint.position.x)
+            maxX = max(maxX, joint.position.x)
+            minY = min(minY, joint.position.y)
+            maxY = max(maxY, joint.position.y)
+        }
+        let tall = maxY - minY
+        guard tall > 0.05, maxX >= minX, aspect > 0 else { return nil }
+        // Room above and below of a quarter of the body's height, as much to each side, and never narrower
+        // than 0.8 of its own height in pixels.
+        let height = min(1, max(0.35, tall * 1.5))
+        let width = min(1, max((maxX - minX) + tall * 0.5 * aspect, height * aspect * 0.8))
+        guard width * height < 0.7 else { return nil }
+        let x = min(max((minX + maxX) / 2 - width / 2, 0), 1 - width)
+        let y = min(max((minY + maxY) / 2 - height / 2, 0), 1 - height)
+        return CGRect(x: x, y: y, width: width, height: height)
     }
 }
 
@@ -123,6 +293,9 @@ final class HipFollower {
         let visibility: Double
         let status: TorsoTrackingStatus
     }
+
+    /// How long the waist stays where you were last seen when Vision misses you, before it lets go.
+    private static let hold = 1.5
 
     private let captureQueue: DispatchQueue
     private let analysisQueue = DispatchQueue(label: "com.nightcam.hips", qos: .userInitiated)
@@ -139,7 +312,7 @@ final class HipFollower {
     init(captureQueue: DispatchQueue) { self.captureQueue = captureQueue }
 
     var captureReference: HipAnchor? {
-        ProcessInfo.processInfo.systemUptime - measuredAt < 0.37 ? displayed ?? target : nil
+        ProcessInfo.processInfo.systemUptime - measuredAt < 1.0 ? displayed ?? target : nil
     }
 
     func reset() {
@@ -160,13 +333,14 @@ final class HipFollower {
         let elapsed = min(0.12, max(1 / 120.0, now - lastFrame))
         lastFrame = now
         if !pending, now >= nextAnalysis {
-            let prior = age < 0.70 ? target : nil
+            let prior = age < Self.hold ? target : nil
             analyze(pixels, aspect: aspect, previous: prior, preferred: prior?.joint ??
                     SIMD2(Double(preferred.x), Double(preferred.y)), at: now)
         }
 
-        let desired = target == nil ? 0 : min(1, max(0, (0.68 - age) / 0.33))
-        visibility += (desired - visibility) * (1 - exp(-elapsed / 0.065))
+        // A missed look or two keeps the waist where you were; it only fades once you've been gone a while.
+        let desired = target == nil ? 0 : min(1, max(0, (Self.hold - age) / 0.4))
+        visibility += (desired - visibility) * (1 - exp(-elapsed / 0.08))
         guard let target = target, visibility > 0.012 else {
             displayed = nil
             return Update(anchor: nil, visibility: 0, status: .searching)
@@ -174,13 +348,13 @@ final class HipFollower {
         var position = displayed ?? target
         let delta = target.joint - position.joint
         let distance = simd_length(delta)
-        if distance > 0.0024 {
-            let response = min(0.17, max(0.046, 0.17 - distance * 2.1))
-            position.joint += delta * (1 - exp(-elapsed / response))
-        }
-        position.waistLift += (target.waistLift - position.waistLift) * (1 - exp(-elapsed / 0.23))
+        // Small wobbles in what Vision sees are smoothed away; real moves are followed quickly.
+        let settle = min(1, max(0, (distance - 0.0015) / 0.0065))
+        let response = min(0.28, max(0.07, 0.28 - distance * 3.5))
+        position.joint += delta * (settle * (1 - exp(-elapsed / response)))
+        position.waistLift += (target.waistLift - position.waistLift) * (1 - exp(-elapsed / 0.4))
         displayed = position
-        return Update(anchor: position, visibility: visibility, status: age < 0.35 ? .tracking : .searching)
+        return Update(anchor: position, visibility: visibility, status: age < 0.9 ? .tracking : .searching)
     }
 
     private func analyze(_ pixels: CVPixelBuffer, aspect: Double, previous: HipAnchor?,
@@ -193,13 +367,21 @@ final class HipFollower {
             let anchor = self.locator.update(pixels, aspect: aspect, near: preferred, previous: previous, at: time)
             self.captureQueue.async {
                 self.pending = false
+                // A look that took a while still counts when the phone is busy.
                 guard self.generation == ticket, let anchor = anchor,
-                      ProcessInfo.processInfo.systemUptime - time < 0.35 else { return }
-                if time - self.measuredAt > 0.68 {
+                      ProcessInfo.processInfo.systemUptime - time < 0.9 else { return }
+                if time - self.measuredAt > Self.hold {
                     self.displayed = nil
                     self.visibility = 0
+                    self.target = anchor
+                } else if let current = self.target, simd_distance(current.joint, anchor.joint) < 0.04 {
+                    // Close to where you were: averaged with it, which steadies the jitter between looks.
+                    var steadied = anchor
+                    steadied.joint = current.joint + (anchor.joint - current.joint) * 0.55
+                    self.target = steadied
+                } else {
+                    self.target = anchor
                 }
-                self.target = anchor
                 self.measuredAt = time
             }
         }
@@ -214,9 +396,8 @@ final class HipFollower {
         let scale = min(1, 1152 / max(size.width, size.height))
         let normalized = image.transformed(by: CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
                                                                 tx: -image.extent.minX * scale, ty: -image.extent.minY * scale))
-        let handler = VNImageRequestHandler(ciImage: normalized, orientation: .up)
         let start = previous?.joint ?? SIMD2(Double(preferred.x), Double(preferred.y))
-        return HipLocator().locate(in: handler, aspect: aspect, near: start, previous: previous) ?? previous
+        return HipLocator().locate(in: normalized, aspect: aspect, near: start, previous: previous) ?? previous
     }
 
     static func reshapePhoto(_ image: CIImage, settings: TorsoReshapeSettings, reference: HipAnchor?) -> CIImage? {

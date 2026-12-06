@@ -54,12 +54,16 @@ final class PCLink {
     private var sessionTurned = false
     private var sessionGeneration = 0
     private var needsKeyFrame = true
+    /// Frames the encoder failed in a row. A few means it's stuck, so it's started over.
+    private var failedFrames = 0
 
     // Read from the camera queue, so guarded by the lock.
     private let lock = NSLock()
     private var connected = false
     private var inFlight = 0
     private var lastFrame = 0.0
+    /// Set when the encoder stopped answering, so the next frame starts a fresh one.
+    private var stalled = false
 
     init() {
         if let device = MTLCreateSystemDefaultDevice() {
@@ -133,8 +137,11 @@ final class PCLink {
     private func submit(_ frame: Frame) {
         lock.lock()
         let now = ProcessInfo.processInfo.systemUptime
-        // If the encoder ever stops answering, start over rather than freeze the stream.
-        if inFlight >= Self.maxInFlight, now - lastFrame > 1.5 { inFlight = 0 }
+        // If the encoder ever stops answering, start a fresh one rather than freeze the stream.
+        if inFlight >= Self.maxInFlight, now - lastFrame > 1.0 {
+            inFlight = 0
+            stalled = true
+        }
         guard connected, inFlight < Self.maxInFlight, now - lastFrame >= Self.frameInterval * 0.9 else {
             lock.unlock()
             return
@@ -219,6 +226,14 @@ final class PCLink {
     }
 
     private func encode(_ frame: Frame, at time: Double) -> Bool {
+        lock.lock()
+        let restart = stalled
+        stalled = false
+        lock.unlock()
+        if restart {
+            Diagnostics.step("restarting the USB viewer encoder after it stopped answering")
+            endSession()
+        }
         let image: CIImage
         switch frame {
         case .image(let picture): image = picture
@@ -278,8 +293,19 @@ final class PCLink {
         defer { finishedFrame() }
         guard status == noErr, let sample = sample, client >= 0 else {
             needsKeyFrame = true
+            if status != noErr {
+                failedFrames += 1
+                // An encoder that keeps failing (for one, after the hardware encoder was busy with a clone)
+                // is replaced, instead of stuttering until the camera restarts.
+                if failedFrames >= 3 {
+                    failedFrames = 0
+                    Diagnostics.step("restarting the USB viewer encoder after it failed \(status)")
+                    endSession()
+                }
+            }
             return
         }
+        failedFrames = 0
         guard let payload = Self.annexB(sample, turned: turned) else { return }
         send(.video, payload)
     }
