@@ -71,6 +71,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var look = CameraLook()
     private var liveMatte: PersonMatte?
     private var reshape = TorsoReshapeSettings()
+    private var retouch = RetouchSettings()
+    private let faceFinder = FaceFinder()
     private lazy var hipFollower = HipFollower(captureQueue: queue)
     private var followedWaist: CGPoint?
     private var torsoTracking = TorsoTrackingStatus.off {
@@ -252,6 +254,13 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
     }
 
+    func setRetouch(_ settings: RetouchSettings) {
+        queue.async { [self] in
+            retouch = settings
+            if !settings.isOn { faceFinder.reset() }
+        }
+    }
+
     func setLidar(_ settings: LidarSettings) {
         queue.async { [self] in
             if mode == .lidar, depthSynchronizer != nil {
@@ -421,19 +430,26 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
         let shaped = mode.supportsReshape && body.strength > 0 ? reshapeManually(source, hips: hips, settings: body) : source
         let cloning = mode == .video && (cloneCapturing || !clonePlayers.isEmpty)
-        let matte = personMatte(for: look, image: shaped, pixels: shaped === source ? pixels : nil, required: cloning)
+        let retouching = mode.supportsReshape && retouch.isOn && Retouch.isAvailable
+        let matte = personMatte(for: look, image: shaped, pixels: shaped === source ? pixels : nil,
+                                required: cloning || retouching)
+        // Clear skin and body hair come before the clone and the filter, so both of you get them under any filter.
+        let retouched = retouching
+            ? Retouch.apply(retouch, to: shaped, matte: matte,
+                            faces: faceFinder.faces(in: pixels, extent: shaped.extent, at: ProcessInfo.processInfo.systemUptime))
+            : shaped
         // The clone is stored with its body edits but before the filter, so the filter is applied once to
         // both of you together.
-        if cloneCapturing { captureClone(shaped, matte: matte, at: timestamp) }
-        var scene = shaped
+        if cloneCapturing { captureClone(retouched, matte: matte, at: timestamp) }
+        var scene = retouched
         var filterMatte = look.needsPersonMatte ? matte : nil
         if mode == .video, !clonePlayers.isEmpty {
             // A recording starts every clone from its beginning and plays each once.
             if activity == .startingVideo, recording == nil, audioSettings != nil {
                 clonePlayers.forEach { $0.restart(once: true) }
             }
-            if timestamp.isNumeric, let clones = stackedClones(at: timestamp.seconds, size: shaped.extent.size),
-               let placed = CloneKernels.composite(shaped, clone: clones, liveMatte: matte) {
+            if timestamp.isNumeric, let clones = stackedClones(at: timestamp.seconds, size: retouched.extent.size),
+               let placed = CloneKernels.composite(retouched, clone: clones, liveMatte: matte) {
                 scene = placed
                 if let matte = matte, look.needsPersonMatte { filterMatte = CloneKernels.bothPeople(matte, clone: clones) }
             }
@@ -844,6 +860,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         let renderer = context
         let captureLook = look
         let captureReshape = reshape
+        let captureRetouch = retouch
         let captureTurn = appliedTurn
         let hipReference = captureTurn.isSideways || captureReshape.isFollowingHips ? hipFollower.captureReference : nil
         let capture = PhotoCapture { [weak self] result in
@@ -853,7 +870,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 do {
                     let data = try result.get()
                     let sideways = captureTurn.isSideways
-                    if !sideways, captureLook.isNeutral, captureReshape.strength == 0 {
+                    if !sideways, captureLook.isNeutral, captureReshape.strength == 0, !captureRetouch.isOn {
                         CaptureMedia.saveJPEG(data) { self.saved("Photo saved", error: $0) }
                         return
                     }
@@ -873,10 +890,11 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                     }
                     let unapplied = photoReshape.strength > 0 && reshaped == nil
                     let message = unapplied ? "Photo saved without the waist edit" : "Photo saved"
-                    if !sideways, reshaped == nil, captureLook.isNeutral {
+                    if !sideways, reshaped == nil, captureLook.isNeutral, !captureRetouch.isOn {
                         CaptureMedia.saveJPEG(data) { self.saved(message, error: $0) }
                     } else {
-                        CaptureMedia.saveImage(captureLook.applyToStill(reshaped ?? image), context: renderer) {
+                        let retouched = Retouch.applyToStill(captureRetouch, to: reshaped ?? image)
+                        CaptureMedia.saveImage(captureLook.applyToStill(retouched), context: renderer) {
                             self.saved(message, error: $0)
                         }
                     }

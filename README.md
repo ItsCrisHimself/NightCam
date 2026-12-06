@@ -42,6 +42,10 @@ Cinematic grades, each aware of where you are in the frame:
 - **Golden Era**: warm, grainy 1970s film with faded blacks and a red glow around highlights. Set **Fade**, **Warmth**, and **Grain**.
 - **Crimson**: the room sinks into red darkness while you're lit hot red-orange. Set **Darkness**, **Heat**, and **Contrast**.
 
+## Clear skin and body hair
+
+In Photo or Video, tap **Adjust**. **Clear skin** evens out redness and clears small red spots such as acne. **Body hair** fades fine dark hair on your body; at 100% it removes it. Both work under any filter, and clones, photos and videos get them too. Your head is left alone, so eyebrows, beard and lips stay. Muscle lines, the belly button and nipples are larger than what these touch, so they stay too. Thin dark tattoo lines and small moles can fade with body hair.
+
 ## Waist & Belly
 
 In Photo or Video, tap **Adjust**, raise **Waist & Belly**, and drag the target onto your waist. In **Front / back**, align the sides of your waist with both yellow marks. In **Belly left** or **Belly right**, center your waist on the cross and line up your belly edge with the yellow mark. Use **Target width** and **Target height** to resize it. Anything inside the manual area can move, including a hand or the background. The guide appears in the viewfinder.

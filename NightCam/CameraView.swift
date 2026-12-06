@@ -23,6 +23,9 @@ final class CameraModel: ObservableObject {
     @Published var reshape = TorsoReshapeSettings() {
         didSet { engine.setReshape(reshape) }
     }
+    @Published var retouch = RetouchSettings() {
+        didSet { engine.setRetouch(retouch) }
+    }
     @Published var exposure = LongExposureSettings() {
         didSet { engine.setExposureSettings(exposure) }
     }
@@ -93,6 +96,7 @@ struct CameraView: View {
         case lidarView, lidarRange, relief, smoothing, detail, lidarSmooth, lineSpacing, lineThickness, sweepSpeed, sweepWidth, overlay
         case stacking, duration, farFocus
         case cloneLength, cloneDelay
+        case clearSkin, bodyHair
 
         var isWaist: Bool {
             switch self {
@@ -576,9 +580,10 @@ struct CameraView: View {
             let exposure: [AdjustControl] = [.stacking, .duration, .farFocus]
             return exposure + look
         case .photo, .video:
+            let skin: [AdjustControl] = [.clearSkin, .bodyHair]
             let waist: [AdjustControl] = [.waist, .followHips, .targetWidth, .targetHeight, .bodyPosition]
             let clone: [AdjustControl] = camera.mode == .video ? [.cloneLength, .cloneDelay] : []
-            return look + waist + clone
+            return look + skin + waist + clone
         }
     }
 
@@ -646,6 +651,8 @@ struct CameraView: View {
         case .farFocus: return "Focus"
         case .cloneLength: return "Clone length"
         case .cloneDelay: return "Clone delay"
+        case .clearSkin: return "Clear skin"
+        case .bodyHair: return "Body hair"
         }
     }
 
@@ -795,6 +802,24 @@ struct CameraView: View {
             }
             .pickerStyle(.segmented)
             .disabled(camera.cloneStatus.isBusy)
+        case .clearSkin:
+            retouchSlider(control, value: $camera.retouch.clearSkin, note: "Evens out redness and clears small spots") {
+                camera.retouch.clearSkin = 0
+            }
+        case .bodyHair:
+            retouchSlider(control, value: $camera.retouch.bodyHair, note: "Fades body hair. 100% removes it") {
+                camera.retouch.bodyHair = 0
+            }
+        }
+    }
+
+    private func retouchSlider(_ control: AdjustControl, value: Binding<Double>, note: String,
+                               reset: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(note)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            adjustSlider(control, value: value, range: 0...1, zeroLabel: "Off", reset: reset)
         }
     }
 
