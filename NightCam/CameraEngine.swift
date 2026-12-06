@@ -32,8 +32,14 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var backCameras = [CameraLens: AVCaptureDevice]()
     private var mode = CameraMode.photo
     private var activity = CameraActivity.configuring {
-        didSet { if activity != oldValue { emit(.activity(activity)) } }
+        didSet {
+            guard activity != oldValue else { return }
+            emit(.activity(activity))
+            pcLink.setStatus(linkStatus)
+        }
     }
+    /// The picture for NightCam Viewer on a computer, over the USB cable only.
+    private let pcLink = PCLink()
     private var foreground = true
     private var waitingForCameraPermission = false
     private var wantsFront = false
@@ -83,7 +89,11 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var clonePlayers = [ClonePlayer]()
     private var cloneGeneration = 0
     private var cloneStatus = CloneStatus.none {
-        didSet { if cloneStatus != oldValue { emit(.clone(cloneStatus)) } }
+        didSet {
+            guard cloneStatus != oldValue else { return }
+            emit(.clone(cloneStatus))
+            pcLink.setStatus(linkStatus)
+        }
     }
 
     override init() {
@@ -109,6 +119,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
 
     func start() {
+        pcLink.start()
         queue.async { [self] in
             guard foreground, input == nil, activity == .configuring, !waitingForCameraPermission else { return }
             checkCameraPermission()
@@ -128,8 +139,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             guard active != foreground else { return }
             foreground = active
             if active {
+                pcLink.start()
                 checkCameraPermission()
             } else {
+                pcLink.stop()
                 if activity == .recording { stopVideo() }
                 if activity == .startingVideo { cancelVideoStart() }
                 if activity.isExposing { endExposure(save: false) }
@@ -575,6 +588,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     /// `image` is upright and is what gets recorded. The preview turns it to suit the screen.
     private func publishFrame(_ image: CIImage, timestamp: CMTime, turn: DeviceTurn = .portrait) {
         frames.store(image, turn: turn)
+        pcLink.offer(image)
 
         guard timestamp.isNumeric else { return }
         do {
@@ -1047,7 +1061,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             if now >= run.nextPreview {
                 let snapshot = try accumulator.snapshot(fullResolution: false)
                 let matte = personMatte(for: run.look, image: snapshot)
-                frames.store(run.look.apply(to: snapshot, personMatte: matte))
+                let preview = run.look.apply(to: snapshot, personMatte: matte)
+                frames.store(preview)
+                pcLink.offer(preview)
                 run.nextPreview = now + .milliseconds(200)
             }
         } catch { endExposure(save: false, error: error) }
@@ -1221,6 +1237,24 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 }
             }
         }
+    }
+
+    /// What NightCam Viewer shows over the picture, matching the phone's countdowns.
+    private var linkStatus: PCLink.Status {
+        switch cloneStatus {
+        case let .countdown(seconds):
+            return PCLink.Status(countdown: seconds, caption: "Get into place for your clone")
+        case let .capturing(seconds):
+            return PCLink.Status(countdown: seconds, caption: "Recording your clone", alert: true)
+        case let .recordCountdown(seconds):
+            return PCLink.Status(countdown: seconds, caption: "Recording starts")
+        case .saving:
+            return PCLink.Status(caption: "Placing your clone")
+        case .none, .ready:
+            break
+        }
+        if case let .exposing(seconds) = activity { return PCLink.Status(countdown: seconds, caption: "Long exposure") }
+        return PCLink.Status(recording: activity == .recording)
     }
 
     private var idleCloneStatus: CloneStatus { clonePlayers.isEmpty ? .none : .ready(clonePlayers.count) }

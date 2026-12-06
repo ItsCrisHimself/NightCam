@@ -6,3 +6,6 @@ Payload/
 *.ipa
 *.xcuserstate
 
+Viewer/bin/
+Viewer/obj/
+*.exe

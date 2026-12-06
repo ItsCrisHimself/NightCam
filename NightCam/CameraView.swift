@@ -99,6 +99,7 @@ struct CameraView: View {
     }
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @StateObject private var camera = CameraModel()
     @State private var pinchBase: CGFloat?
     @State private var focusPoint: CGPoint?
@@ -116,22 +117,15 @@ struct CameraView: View {
     var body: some View {
         ZStack {
             viewfinder.ignoresSafeArea()
-            VStack(spacing: 6) {
-                header
-                if let report = camera.crashReport { crashBanner(report) }
-                if !viewOnly || camera.notice?.isError == true { viewfinderStatus }
-                if !viewOnly, showsDepthReadout { depthReadout }
-                if let alignmentHint = alignmentHint {
-                    Text(alignmentHint)
-                        .font(.footnote.weight(.semibold))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(.black.opacity(0.72), in: Capsule())
-                        .padding(.horizontal, 16)
+            if !viewOnly { controlsScrim }
+            if sidewaysLayout {
+                sidewaysScreen
+            } else {
+                VStack(spacing: 6) {
+                    topStack
+                    Spacer(minLength: 0)
+                    if !viewOnly { controls }
                 }
-                Spacer(minLength: 0)
-                if !viewOnly { controls }
             }
             cloneOverlay
                 .allowsHitTesting(false)
@@ -153,6 +147,93 @@ struct CameraView: View {
         }
     }
 
+    /// Sideways the screen is short, so the controls move into a column on the side the phone's bottom is
+    /// on, like the Camera app, and the preview keeps the middle.
+    private var sidewaysLayout: Bool { verticalSizeClass == .compact }
+    private var controlsOnLeft: Bool { camera.turn == .topRight }
+
+    private var topStack: some View {
+        VStack(spacing: 6) {
+            header
+            if let report = camera.crashReport { crashBanner(report) }
+            if !viewOnly || camera.notice?.isError == true { viewfinderStatus }
+            if !viewOnly, showsDepthReadout { depthReadout }
+            if let alignmentHint = alignmentHint {
+                Text(alignmentHint)
+                    .font(.footnote.weight(.semibold))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(.black.opacity(0.72), in: Capsule())
+                    .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    private var sidewaysScreen: some View {
+        HStack(spacing: 0) {
+            if !viewOnly, controlsOnLeft { sideColumn }
+            ZStack(alignment: controlsOnLeft ? .leading : .trailing) {
+                VStack(spacing: 6) {
+                    topStack
+                    Spacer(minLength: 0)
+                    if !viewOnly {
+                        if showAdjustments {
+                            adjustmentPanel.frame(maxWidth: 640)
+                        } else if showsDepthReadout, !camera.lidar.display.isDepthOnly {
+                            depthLegend
+                        }
+                    }
+                }
+                .padding(.bottom, 4)
+                if !viewOnly, !showAdjustments, showsLensControls {
+                    lensControls(vertical: true).padding(.horizontal, 4)
+                }
+            }
+            if !viewOnly, !controlsOnLeft { sideColumn }
+        }
+    }
+
+    private var sideColumn: some View {
+        VStack(spacing: 8) {
+            modeControls(vertical: true)
+            Spacer(minLength: 4)
+            shutter
+            Spacer(minLength: 4)
+            HStack(spacing: 8) {
+                if camera.mode == .lidar, camera.activity != .unavailable { lidarPhotoButton }
+                switchCameraButton
+            }
+        }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 8)
+    }
+
+    // Reaches the screen edges, so no strip of preview shows past it.
+    @ViewBuilder private var controlsScrim: some View {
+        if sidewaysLayout {
+            HStack(spacing: 0) {
+                if !controlsOnLeft { Spacer(minLength: 0) }
+                LinearGradient(colors: [.clear, .black.opacity(0.5), .black.opacity(0.82)],
+                               startPoint: controlsOnLeft ? .trailing : .leading,
+                               endPoint: controlsOnLeft ? .leading : .trailing)
+                    .frame(width: 240)
+                if controlsOnLeft { Spacer(minLength: 0) }
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+        } else {
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                LinearGradient(colors: [.clear, .black.opacity(0.55), .black.opacity(0.88)],
+                               startPoint: .top, endPoint: .bottom)
+                    .frame(height: showAdjustments ? 320 : 260)
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+        }
+    }
+
     private var header: some View {
         HStack(spacing: 8) {
             if !viewOnly {
@@ -167,6 +248,10 @@ struct CameraView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(framing == .fill ? "Fit full camera frame" : "Fill the screen")
+                if sidewaysLayout {
+                    adjustButton
+                    if camera.mode == .video { cloneButton }
+                }
             }
             Spacer()
             Button {
@@ -403,8 +488,11 @@ struct CameraView: View {
         }
     }
 
-    private var lensControls: some View {
-        HStack(spacing: 4) {
+    private var showsLensControls: Bool { camera.mode != .lidar && !camera.info.front && !camera.info.lenses.isEmpty }
+
+    private func lensControls(vertical: Bool = false) -> some View {
+        let layout = vertical ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 4))
+        return layout {
             ForEach(camera.info.lenses) { lens in
                 let selected = abs(camera.info.zoom - lens.rawValue) < 0.08
                 Button { camera.engine.selectLens(lens) } label: {
@@ -429,20 +517,13 @@ struct CameraView: View {
                 adjustmentPanel
             } else {
                 if showsDepthReadout, !camera.lidar.display.isDepthOnly { depthLegend }
-                if camera.mode != .lidar, !camera.info.front, !camera.info.lenses.isEmpty { lensControls }
-                modeControls
+                if showsLensControls { lensControls() }
+                modeControls()
             }
             shutterRow
         }
         .padding(.horizontal, 14)
         .padding(.bottom, 3)
-        .background(alignment: .bottom) {
-            LinearGradient(colors: [.clear, .black.opacity(0.55), .black.opacity(0.88)],
-                           startPoint: .top, endPoint: .bottom)
-                .frame(height: 160)
-                .ignoresSafeArea(edges: .bottom)
-                .allowsHitTesting(false)
-        }
     }
 
     // Shows one setting at a time so the preview stays visible while adjusting.
@@ -794,16 +875,18 @@ struct CameraView: View {
         .accessibilityLabel(camera.lidar.range == 0 ? "Depth colors, near to far" : "Depth colors, near to \(camera.lidar.range) meters")
     }
 
-    private var modeControls: some View {
-        HStack(spacing: 3) {
+    private func modeControls(vertical: Bool = false) -> some View {
+        let layout = vertical ? AnyLayout(VStackLayout(spacing: 3)) : AnyLayout(HStackLayout(spacing: 3))
+        return layout {
             ForEach(CameraMode.allCases) { mode in
                 let selected = camera.mode == mode
                 Button { camera.selectMode(mode) } label: {
                     Text(mode.rawValue)
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
                         .foregroundStyle(selected ? accent : .white)
                         .padding(.horizontal, 11)
-                        .frame(minHeight: 36)
+                        .frame(maxWidth: vertical ? .infinity : nil, minHeight: vertical ? 34 : 36)
                         .background(selected ? panel : .clear, in: Capsule())
                 }
                 .buttonStyle(.plain)
@@ -812,23 +895,28 @@ struct CameraView: View {
             }
         }
         .padding(3)
-        .background(.black.opacity(0.62), in: Capsule())
+        .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 21, style: .continuous))
+        .fixedSize()
+    }
+
+    private var adjustButton: some View {
+        Button { showAdjustments.toggle() } label: {
+            Label("Adjust", systemImage: "slider.horizontal.3")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(showAdjustments ? accent : .white)
+                .padding(.horizontal, 11)
+                .frame(minHeight: 44)
+                .background(.black.opacity(0.65), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(showAdjustments ? "Closes camera adjustments" : "Opens camera adjustments")
+        .disabled(!canEditEffects)
     }
 
     private var shutterRow: some View {
         ZStack {
             HStack {
-                Button { showAdjustments.toggle() } label: {
-                    Label("Adjust", systemImage: "slider.horizontal.3")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(showAdjustments ? accent : .white)
-                        .padding(.horizontal, 11)
-                        .frame(minHeight: 44)
-                        .background(.black.opacity(0.65), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityHint(showAdjustments ? "Closes camera adjustments" : "Opens camera adjustments")
-                .disabled(!canEditEffects)
+                adjustButton
                 if camera.mode == .video { cloneButton }
                 Spacer()
                 if camera.mode == .lidar, camera.activity != .unavailable { lidarPhotoButton }

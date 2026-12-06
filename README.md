@@ -62,9 +62,15 @@ The waist edit on each clone is kept from when you recorded it, and on the live 
 
 ## Sideways and remote shutter
 
-Turn the phone sideways and the whole app turns with it, even with rotation lock on, so screen mirroring to a TV shows a wide picture. Photos, videos, LiDAR, and long exposures are saved landscape. While sideways, the waist follows your hips and its guide is hidden. Keep the phone still while recording; the picture keeps the way it started.
+Turn the phone sideways and the whole app turns with it, even with rotation lock on, so screen mirroring to a TV shows a wide picture. Sideways, the controls sit in a column on the side the phone's bottom is on, like the Camera app. Photos, videos, LiDAR, and long exposures are saved landscape. While sideways, the waist follows your hips and its guide is hidden. Keep the phone still while recording; the picture keeps the way it started.
 
 The volume buttons and a Bluetooth selfie remote work as the shutter, like in the Camera app: press to take a photo, start a recording, or stop it. This needs iOS 17.2 or later.
+
+## Watch on your PC over USB
+
+Run **NightCamViewer.exe** on your Windows PC (it needs Apple Devices or iTunes installed, which Sideloadly already uses, and .NET 10 Desktop Runtime). Plug your iPhone in with a cable and open NightCam. The viewer shows NightCam's live picture with your filter, waist edit, and clones, plus the REC timer and the clone and recording countdowns, big enough to read from across the room. Double-click or press **F11** for full screen, **Esc** to leave it, and **T** to keep the window on top.
+
+The picture only travels through the cable. NightCam listens on the phone's own internal address, which Wi-Fi and the internet can't reach, and the viewer only connects to phones plugged in by USB. The viewer itself doesn't accept any connections. It shows NightCam only, not the rest of your phone.
 
 ## If NightCam closes unexpectedly
 
