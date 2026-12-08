@@ -25,10 +25,13 @@ final class PCLink {
     }
 
     private enum Message: UInt8 {
-        case hello = 0, status = 2, video = 3
+        case hello = 0, status = 2, video = 3, notice = 4
     }
 
     private static let frameInterval = 1.0 / 30
+    /// A frame older than this when it's ready to go is dropped, and a keyframe sent soon after instead,
+    /// so a viewer that fell behind catches up at once rather than freezing.
+    private static let staleAfter = 0.25
     /// Frames being drawn or encoded at once. Two lets one encode while the next is prepared.
     private static let maxInFlight = 2
     private static let startCode: [UInt8] = [0, 0, 0, 1]
@@ -48,6 +51,8 @@ final class PCLink {
     private var listener: Int32 = -1
     private var acceptSource: DispatchSourceRead?
     private var client: Int32 = -1
+    /// Reads what the viewer sends back: a request for a keyframe, or the end of the connection.
+    private var clientSource: DispatchSourceRead?
     private var status = Status()
     private var session: VTCompressionSession?
     private var sessionSize = CGSize.zero
@@ -56,6 +61,9 @@ final class PCLink {
     private var needsKeyFrame = true
     /// Frames the encoder failed in a row. A few means it's stuck, so it's started over.
     private var failedFrames = 0
+    /// After a late frame was dropped, the frames built on it are dropped too until the next keyframe,
+    /// so the viewer never shows a smeared picture.
+    private var droppingUntilKey = false
 
     // Read from the camera queue, so guarded by the lock.
     private let lock = NSLock()
@@ -64,6 +72,9 @@ final class PCLink {
     private var lastFrame = 0.0
     /// Set when the encoder stopped answering, so the next frame starts a fresh one.
     private var stalled = false
+    /// While a frame is being written to a slow viewer. That's the cable, not the encoder, so the
+    /// encoder isn't restarted for it.
+    private var sending = false
 
     init() {
         if let device = MTLCreateSystemDefaultDevice() {
@@ -138,7 +149,7 @@ final class PCLink {
         lock.lock()
         let now = ProcessInfo.processInfo.systemUptime
         // If the encoder ever stops answering, start a fresh one rather than freeze the stream.
-        if inFlight >= Self.maxInFlight, now - lastFrame > 1.0 {
+        if inFlight >= Self.maxInFlight, now - lastFrame > 1.0, !sending {
             inFlight = 0
             stalled = true
         }
@@ -164,6 +175,15 @@ final class PCLink {
         lock.unlock()
     }
 
+    /// Shows a message on the viewer for a few seconds, like the phone's own notices.
+    func showNotice(_ text: String, isError: Bool) {
+        queue.async { [self] in
+            guard client >= 0,
+                  let data = try? JSONSerialization.data(withJSONObject: ["text": text, "error": isError]) else { return }
+            send(.notice, data)
+        }
+    }
+
     func setStatus(_ status: Status) {
         queue.async { [self] in
             guard status != self.status else { return }
@@ -187,6 +207,11 @@ final class PCLink {
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK)
         client = fd
         needsKeyFrame = true
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        source.setEventHandler { [weak self] in self?.readViewer(fd) }
+        source.setCancelHandler { close(fd) }
+        clientSource = source
+        source.resume()
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         let hello = try? JSONSerialization.data(withJSONObject: ["app": "NightCam", "version": version, "protocol": 2])
         send(.hello, hello ?? Data())
@@ -205,9 +230,27 @@ final class PCLink {
         lock.unlock()
         endSession()
         guard client >= 0 else { return }
-        close(client)
+        if let source = clientSource {
+            // Its cancel handler closes the connection.
+            source.cancel()
+            clientSource = nil
+        } else {
+            close(client)
+        }
         client = -1
         Diagnostics.step("USB viewer disconnected")
+    }
+
+    /// NightCam Viewer 2.1 and later sends a 1 when it lost its place and needs a keyframe to go on.
+    private func readViewer(_ fd: Int32) {
+        guard fd == client else { return }
+        var bytes = [UInt8](repeating: 0, count: 64)
+        let count = read(fd, &bytes, bytes.count)
+        if count == 0 || count < 0 && errno != EINTR && errno != EAGAIN {
+            dropViewer()
+            return
+        }
+        if count > 0, bytes[0..<count].contains(1) { needsKeyFrame = true }
     }
 
     private func sendStatus() {
@@ -233,6 +276,11 @@ final class PCLink {
         if restart {
             Diagnostics.step("restarting the USB viewer encoder after it stopped answering")
             endSession()
+        }
+        // Waited too long behind a slow viewer: skipped, and the next frame is a keyframe.
+        if ProcessInfo.processInfo.systemUptime - time > Self.staleAfter {
+            needsKeyFrame = true
+            return false
         }
         let image: CIImage
         switch frame {
@@ -280,17 +328,18 @@ final class PCLink {
             duration: .invalid, frameProperties: options, infoFlagsOut: nil
         ) { [weak self] status, _, sample in
             guard let self = self else { return }
-            self.queue.async { self.encoded(status, sample, generation: generation, turned: turned) }
+            self.queue.async { self.encoded(status, sample, generation: generation, turned: turned, time: time) }
         }
         guard result == noErr else { return false }
         needsKeyFrame = false
         return true
     }
 
-    private func encoded(_ status: OSStatus, _ sample: CMSampleBuffer?, generation: Int, turned: Bool) {
+    private func encoded(_ status: OSStatus, _ sample: CMSampleBuffer?, generation: Int, turned: Bool, time: Double) {
         // A frame from a session that was replaced was already counted as done.
         guard generation == sessionGeneration else { return }
-        defer { finishedFrame() }
+        // The encoder is done with it. Sending is apart, so a slow cable never looks like a stuck encoder.
+        finishedFrame()
         guard status == noErr, let sample = sample, client >= 0 else {
             needsKeyFrame = true
             if status != noErr {
@@ -307,7 +356,22 @@ final class PCLink {
         }
         failedFrames = 0
         guard let payload = Self.annexB(sample, turned: turned) else { return }
+        let key = (payload.first ?? 0) & 1 != 0
+        if key {
+            droppingUntilKey = false
+        } else if droppingUntilKey || ProcessInfo.processInfo.systemUptime - time > Self.staleAfter {
+            // Behind a slow viewer: dropped instead of sent late, and a keyframe lets it pick up again.
+            droppingUntilKey = true
+            needsKeyFrame = true
+            return
+        }
+        lock.lock()
+        sending = true
+        lock.unlock()
         send(.video, payload)
+        lock.lock()
+        sending = false
+        lock.unlock()
     }
 
     /// The frame as the viewer wants it: flags (1 keyframe, 2 turned), a timestamp in microseconds, then the
@@ -395,8 +459,9 @@ final class PCLink {
             kVTCompressionPropertyKey_ProfileLevel: kVTProfileLevel_H264_High_AutoLevel,
             kVTCompressionPropertyKey_AllowFrameReordering: kCFBooleanFalse as Any,
             kVTCompressionPropertyKey_ExpectedFrameRate: 30,
-            kVTCompressionPropertyKey_MaxKeyFrameInterval: 60,
-            kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: 2,
+            // A keyframe every second at most, so a viewer that missed a frame never waits long.
+            kVTCompressionPropertyKey_MaxKeyFrameInterval: 30,
+            kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: 1,
             kVTCompressionPropertyKey_AverageBitRate: bitRate,
             kVTCompressionPropertyKey_ColorPrimaries: kCVImageBufferColorPrimaries_ITU_R_709_2,
             kVTCompressionPropertyKey_TransferFunction: kCVImageBufferTransferFunction_ITU_R_709_2,
@@ -420,6 +485,7 @@ final class PCLink {
         sessionSize = .zero
         sessionGeneration += 1
         needsKeyFrame = true
+        droppingUntilKey = false
         lock.lock()
         inFlight = 0
         lock.unlock()

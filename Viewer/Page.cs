@@ -38,7 +38,8 @@ static class Page
   .badge { position: absolute; border-radius: 16px; padding: 7px 16px 8px; font-size: 14px; font-weight: 600;
     opacity: 0; transition: opacity .6s; pointer-events: none; }
   .badge.show { opacity: 1; transition: opacity .15s; }
-  #hint { left: 50%; bottom: 28px; transform: translateX(-50%); white-space: nowrap; }
+  #hint { left: 50%; bottom: 28px; transform: translateX(-50%); width: max-content; max-width: 86vw; text-align: center; }
+  #hint.error { color: #ff8a84; }
   #info { right: 24px; top: 24px; font-variant-numeric: tabular-nums; color: rgba(255, 255, 255, .85); }
 </style>
 </head>
@@ -66,6 +67,18 @@ let decoder = null, streamKey = "", waitingForKey = true, connected = false, has
 let frames = 0, fps = 0, fullScreen = false;
 // Frames sent turned a quarter clockwise, by timestamp, so they're drawn upright again.
 const turnedAt = new Map();
+// The newest decoded picture, drawn at the screen's next refresh. Older ones are skipped, never queued.
+let pending = null, paintQueued = false;
+let lastKeyRequest = 0;
+
+// After a missed frame the decoder can only go on from a keyframe, so the phone is asked for one right away
+// instead of the picture freezing until the next regular one.
+function requestKey() {
+  const now = performance.now();
+  if (now - lastKeyRequest < 250) return;
+  lastKeyRequest = now;
+  host.postMessage({ kind: "key" });
+}
 
 // ---- Video ----
 
@@ -87,13 +100,14 @@ function closeDecoder() {
   decoder = null;
   streamKey = "";
   waitingForKey = true;
+  if (pending) { pending.frame.close(); pending = null; }
 }
 
 function openDecoder(sps) {
   closeDecoder();
   const hex = n => n.toString(16).padStart(2, "0");
   const codec = "avc1." + hex(sps[0]) + hex(sps[1]) + hex(sps[2]);
-  decoder = new VideoDecoder({ output: draw, error: e => { log("decoder: " + e.message); closeDecoder(); } });
+  decoder = new VideoDecoder({ output: decoded, error: e => { log("decoder: " + e.message); closeDecoder(); requestKey(); } });
   // No description: the frames arrive in Annex B form with their stream settings inline.
   decoder.configure({ codec, optimizeForLatency: true });
   streamKey = Array.from(sps, hex).join("");
@@ -108,21 +122,35 @@ function onVideo(bytes, key, timestamp, turned) {
     }
     waitingForKey = false;
   }
-  if (!decoder || waitingForKey) return;
-  // If decoding falls behind, skip ahead to the next keyframe instead of building up delay.
-  if (!key && decoder.decodeQueueSize > 6) { waitingForKey = true; return; }
+  if (!decoder || waitingForKey) { if (connected) requestKey(); return; }
+  // Far behind: skip to a fresh keyframe from the phone instead of building up delay.
+  if (!key && decoder.decodeQueueSize > 12) { waitingForKey = true; requestKey(); return; }
   try {
     if (turned) turnedAt.set(timestamp, true);
     decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp, data: bytes }));
   } catch (e) {
     log("decode: " + e.message);
     closeDecoder();
+    requestKey();
   }
 }
 
-function draw(frame) {
+function decoded(frame) {
   const turned = turnedAt.has(frame.timestamp);
   for (const t of turnedAt.keys()) { if (t <= frame.timestamp) turnedAt.delete(t); else break; }
+  if (pending) pending.frame.close();
+  pending = { frame, turned };
+  if (!paintQueued) { paintQueued = true; requestAnimationFrame(paint); }
+}
+
+function paint() {
+  paintQueued = false;
+  const next = pending;
+  pending = null;
+  if (next) draw(next.frame, next.turned);
+}
+
+function draw(frame, turned) {
   const width = turned ? frame.displayHeight : frame.displayWidth;
   const height = turned ? frame.displayWidth : frame.displayHeight;
   if (canvas.width !== width || canvas.height !== height) {
@@ -208,8 +236,9 @@ function showInfo(ms) {
 }
 
 let hintTimer = 0;
-function showHint(text, ms) {
+function showHint(text, ms, error) {
   $("hint").textContent = text;
+  $("hint").classList.toggle("error", !!error);
   $("hint").classList.add("show");
   clearTimeout(hintTimer);
   hintTimer = setTimeout(() => $("hint").classList.remove("show"), ms);
@@ -230,6 +259,7 @@ host.addEventListener("message", e => {
   else if (m.kind === "status") setStatus(m);
   else if (m.kind === "fullscreen") { fullScreen = m.on; wake(); }
   else if (m.kind === "hint") showHint(m.text, 2500);
+  else if (m.kind === "notice") showHint(m.text, 4500, m.error);
 });
 
 host.addEventListener("sharedbufferreceived", e => {

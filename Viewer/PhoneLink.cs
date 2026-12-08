@@ -52,12 +52,17 @@ sealed class PhoneLink
 
     public event Action<LinkState>? StateChanged;
     public event Action<PhoneStatus>? StatusChanged;
+    /// A message the phone shows, such as a clone being placed or the phone getting hot.
+    public event Action<string, bool>? NoticeReceived;
     /// Called on the link's own thread.
     public event Action<VideoChunk>? VideoReceived;
 
     volatile bool running;
     TcpClient? current;
+    volatile NetworkStream? currentStream;
+    readonly object writeLock = new();
     LinkState? reported;
+    static readonly byte[] KeyFrameRequest = [1];
 
     public void Start()
     {
@@ -69,6 +74,22 @@ sealed class PhoneLink
     {
         running = false;
         current?.Dispose();
+    }
+
+    /// Asks NightCam for a keyframe, so the picture goes on at once after the viewer missed a frame.
+    /// NightCam 4.4 and later answers; older versions ignore it.
+    public void RequestKeyFrame()
+    {
+        var stream = currentStream;
+        if (stream is null) return;
+        try
+        {
+            lock (writeLock) stream.Write(KeyFrameRequest);
+        }
+        catch (Exception)
+        {
+            // The connection is ending; the reader notices and reconnects.
+        }
     }
 
     void Run()
@@ -120,6 +141,7 @@ sealed class PhoneLink
         client.ReceiveTimeout = 0;
         client.ReceiveBufferSize = 8 * 1024 * 1024;
         var stream = client.GetStream();
+        currentStream = stream;
         var header = new byte[5];
         bool greeted = false;
         try
@@ -146,6 +168,9 @@ sealed class PhoneLink
                         case 2:
                             StatusChanged?.Invoke(PhoneStatus.Parse(payload.AsMemory(0, length)));
                             break;
+                        case 4 when NoticeReceived is { } notice:
+                            if (ParseNotice(payload.AsMemory(0, length)) is { } parsed) notice(parsed.Text, parsed.Error);
+                            break;
                         case 3 when greeted && length > 9 && VideoReceived is { } handler:
                             bool key = (payload[0] & 1) != 0;
                             bool turned = (payload[0] & 2) != 0;
@@ -165,6 +190,23 @@ sealed class PhoneLink
         finally
         {
             current = null;
+            currentStream = null;
+        }
+    }
+
+    static (string Text, bool Error)? ParseNotice(ReadOnlyMemory<byte> json)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            if (!root.TryGetProperty("text", out var text) || text.ValueKind != JsonValueKind.String) return null;
+            bool error = root.TryGetProperty("error", out var flag) && flag.ValueKind == JsonValueKind.True;
+            return (text.GetString() ?? "", error);
+        }
+        catch (JsonException)
+        {
+            return null;
         }
     }
 

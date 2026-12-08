@@ -40,6 +40,10 @@ final class CameraModel: ObservableObject {
         didSet { engine.setFullResolution(fullResolution) }
     }
     @Published private(set) var cloneStatus = CloneStatus.none
+    /// Filters saved with their sliders, kept between launches.
+    @Published private(set) var savedLooks = SavedLooks.load() {
+        didSet { SavedLooks.store(savedLooks) }
+    }
     /// Which way the phone is standing. The whole app turns to match.
     @Published private(set) var turn = DeviceTurn.portrait
     private let tilt = TiltWatcher()
@@ -76,6 +80,34 @@ final class CameraModel: ObservableObject {
         if mode == .lidar { depthReading = .waiting }
         notice = nil
         engine.changeMode(mode)
+    }
+
+    /// Saves the current filter and its sliders. The same name replaces the saved filter with that name.
+    func saveLook(named name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = trimmed.isEmpty ? suggestedLookName : String(trimmed.prefix(40))
+        var saved = SavedLook(name: title, look: look)
+        if let index = savedLooks.firstIndex(where: { $0.name.caseInsensitiveCompare(title) == .orderedSame }) {
+            saved.id = savedLooks[index].id
+            savedLooks[index] = saved
+        } else {
+            savedLooks.append(saved)
+        }
+        notice = Notice(message: "Saved \u{201C}\(title)\u{201D}. Pick it at the top of the filter menu.", isError: false)
+    }
+
+    func deleteLook(_ saved: SavedLook) {
+        savedLooks.removeAll { $0.id == saved.id }
+    }
+
+    /// The filter's name, numbered if that name is taken.
+    var suggestedLookName: String {
+        let base = look.filter.rawValue
+        let taken = Set(savedLooks.map { $0.name.lowercased() })
+        guard taken.contains(base.lowercased()) else { return base }
+        var number = 2
+        while taken.contains("\(base) \(number)".lowercased()) { number += 1 }
+        return "\(base) \(number)"
     }
 
     func dismissNotice(_ id: UUID) {
@@ -120,6 +152,8 @@ struct CameraView: View {
     @State private var selectedControl: AdjustControl?
     @State private var manualDragCenter: CGPoint?
     @State private var showsCloneOptions = false
+    @State private var namingLook = false
+    @State private var lookName = ""
 
     private let panel = Color(red: 0.098, green: 0.111, blue: 0.129)
     private let accent = Color(red: 1, green: 0.77, blue: 0.39)
@@ -1144,6 +1178,36 @@ struct CameraView: View {
     private var filterPicker: some View {
         let styled = !camera.look.isNeutral
         return Menu {
+            if !camera.savedLooks.isEmpty {
+                Section("Saved") {
+                    ForEach(camera.savedLooks) { saved in
+                        Button { applySaved(saved) } label: {
+                            if saved.matches(camera.look) {
+                                Label(saved.name, systemImage: "checkmark")
+                            } else {
+                                Text(saved.name)
+                            }
+                        }
+                    }
+                }
+            }
+            Section {
+                Button {
+                    lookName = camera.suggestedLookName
+                    namingLook = true
+                } label: {
+                    Label("Save this filter\u{2026}", systemImage: "square.and.arrow.down")
+                }
+                if !camera.savedLooks.isEmpty {
+                    Menu {
+                        ForEach(camera.savedLooks) { saved in
+                            Button(saved.name, role: .destructive) { camera.deleteLook(saved) }
+                        }
+                    } label: {
+                        Label("Delete a saved filter", systemImage: "trash")
+                    }
+                }
+            }
             Picker("Filter", selection: filterSelection) {
                 Text(CameraFilter.original.rawValue).tag(CameraFilter.original)
                 Section("Studio") {
@@ -1171,6 +1235,19 @@ struct CameraView: View {
         }
         .accessibilityLabel("Filter")
         .accessibilityValue(camera.look.filter.rawValue)
+        .alert("Save filter", isPresented: $namingLook) {
+            TextField("Name", text: $lookName)
+            Button("Save") { camera.saveLook(named: lookName) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Saves \(camera.look.filter.rawValue) with all its sliders, so you can pick it again in one tap. Using a saved name replaces it.")
+        }
+    }
+
+    private func applySaved(_ saved: SavedLook) {
+        guard let look = saved.applied(to: camera.look) else { return }
+        camera.look = look
+        selectedControl = effectControls.first ?? (look.filter == .original ? AdjustControl.saturation : AdjustControl.intensity)
     }
 
     private var filterSelection: Binding<CameraFilter> {

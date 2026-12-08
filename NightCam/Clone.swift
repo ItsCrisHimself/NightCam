@@ -4,8 +4,9 @@ import CoreImage
 struct CloneSettings: Equatable {
     static let lengths = [15, 30, 60]
     static let delays = [5, 10, 15]
-    /// More clones crowd the frame and each one costs another video to decode.
-    static let maxClones = 3
+    /// Each clone is another video playing at once. Memory isn't the limit (clones play from files);
+    /// past five the frame gets crowded and the phone works harder.
+    static let maxClones = 5
 
     /// Seconds of you recorded as the clone.
     var length = 30
@@ -254,6 +255,9 @@ private final class CloneStream {
 /// blending from the best-matching moment near the end back into the start so there's no jump.
 final class ClonePlayer {
     private static let blend = 0.5
+    /// Clone videos are opened here, ahead of when they're needed. Opening one on the camera queue made the
+    /// picture hitch every time a clone looped.
+    private static let opener = DispatchQueue(label: "com.nightcam.clone-open", qos: .userInitiated)
 
     let clip: CloneClip
     private var main: CloneStream?
@@ -261,6 +265,11 @@ final class ClonePlayer {
     private var position = 0.0
     private var lastTime: Double?
     private var once = false
+    /// Guards the three below, which the opener queue also touches.
+    private let lock = NSLock()
+    private var opened: CloneStream?
+    private var opening = false
+    private var openGeneration = 0
 
     init(clip: CloneClip) { self.clip = clip }
 
@@ -270,6 +279,11 @@ final class ClonePlayer {
         next = nil
         position = 0
         lastTime = nil
+        lock.lock()
+        openGeneration += 1
+        opened = nil
+        opening = false
+        lock.unlock()
     }
 
     /// `time` is the camera frame's time in seconds; the clone advances by the time between frames.
@@ -278,7 +292,9 @@ final class ClonePlayer {
         lastTime = time
         position += step
         if once || clip.loopEnd < Self.blend * 2 {
-            return stream(&main)?.image(at: min(position, clip.duration))
+            // A recording starts every clone together, so it doesn't wait for the background.
+            if main == nil { main = takeOpened() ?? CloneStream(clip: clip) }
+            return main?.image(at: min(position, clip.duration))
         }
         let blendStart = clip.loopEnd - Self.blend
         if position >= clip.loopEnd {
@@ -287,16 +303,53 @@ final class ClonePlayer {
             next = nil
             position -= blendStart
         }
-        guard let current = stream(&main)?.image(at: position) else { return nil }
-        guard position > blendStart, let start = stream(&next)?.image(at: position - blendStart) else { return current }
+        if main == nil {
+            // The clone appears a moment later instead of the camera waiting for its video to open.
+            main = takeOpened()
+            if main == nil {
+                prepare()
+                return nil
+            }
+        }
+        // The next loop's video is opened a little before the blend needs it.
+        if next == nil, position > blendStart - 1.5 { prepare() }
+        guard let current = main?.image(at: position) else { return nil }
+        guard position > blendStart else { return current }
+        if next == nil { next = takeOpened() ?? CloneStream(clip: clip) }
+        guard let start = next?.image(at: position - blendStart) else { return current }
         let amount = min(1, (position - blendStart) / Self.blend)
         return current.applyingFilter("CIDissolveTransition", parameters: [
             kCIInputTargetImageKey: start, kCIInputTimeKey: amount
         ])
     }
 
-    private func stream(_ stream: inout CloneStream?) -> CloneStream? {
-        if stream == nil { stream = CloneStream(clip: clip) }
+    private func prepare() {
+        lock.lock()
+        guard !opening, opened == nil else {
+            lock.unlock()
+            return
+        }
+        opening = true
+        let generation = openGeneration
+        lock.unlock()
+        let clip = self.clip
+        Self.opener.async { [weak self] in
+            let stream = CloneStream(clip: clip)
+            guard let self = self else { return }
+            self.lock.lock()
+            if self.openGeneration == generation {
+                self.opened = stream
+                self.opening = false
+            }
+            self.lock.unlock()
+        }
+    }
+
+    private func takeOpened() -> CloneStream? {
+        lock.lock()
+        defer { lock.unlock() }
+        let stream = opened
+        opened = nil
         return stream
     }
 }

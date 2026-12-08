@@ -50,6 +50,7 @@ sealed class ViewerWindow : Window
             status = newStatus;
             PostStatus();
         });
+        link.NoticeReceived += (text, error) => Dispatcher.InvokeAsync(() => Post(new { kind = "notice", text, error }));
         link.VideoReceived += OnVideo;
 
         SourceInitialized += (_, _) =>
@@ -148,6 +149,9 @@ sealed class ViewerWindow : Window
                 }
 #endif
                 break;
+            case "key":
+                link.RequestKeyFrame();
+                break;
             case "fullscreen":
                 ToggleFullScreen();
                 break;
@@ -222,6 +226,7 @@ sealed class ViewerWindow : Window
             {
                 DebugLog("deliver failed: " + error);
                 skipToKey = true;
+                link.RequestKeyFrame();
             }
             finally
             {
@@ -245,6 +250,7 @@ sealed class ViewerWindow : Window
     {
         skipToKey = true;
         while (chunks.TryDequeue(out var chunk)) ArrayPool<byte>.Shared.Return(chunk.Buffer);
+        if (state == nameof(LinkState.Connected)) link.RequestKeyFrame();
     }
 
     [System.Diagnostics.Conditional("DEBUG")]

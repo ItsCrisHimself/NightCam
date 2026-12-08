@@ -77,6 +77,12 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var pressureObservation: NSKeyValueObservation?
     /// The frame rate the camera was slowed to because the phone is warm.
     private var pressureFrameRate: Int32?
+    /// When the camera was last slowed, so it isn't sped up again right away.
+    private var pressureSlowedAt = 0.0
+    private var pressureRecheck = false
+    /// A phone right at the limit would otherwise switch frame rates every few seconds, and each switch
+    /// makes the picture hitch.
+    private static let pressureHold = 20.0
     private var configureGeneration = 0
     private var lidarFramesArrived = false
     private var lidarRestarted = false
@@ -473,7 +479,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             hips = hipFollower.update(analysis, aspect: Double(source.extent.height / source.extent.width),
                                       preferred: CGPoint(x: body.manual.center.x, y: body.manual.center.y + 0.035))
         }
-        let warp = mode.supportsReshape && body.strength > 0 ? waistWarp(hips: hips, settings: body) : nil
+        let warp = mode.supportsReshape && body.strength > 0
+            ? waistWarp(hips: hips, settings: body, sideways: turn.isSideways) : nil
         let shaped = warp.flatMap { $0(source) } ?? source
         // Vision finds you in the same small camera picture every frame (switching between sizes stalled it),
         // and the waist edit is applied to what it found, so the matte still fits the edited you.
@@ -510,7 +517,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     /// The waist edit for this frame, applied the same way to the picture and to the person matte. Nil when
     /// there's nothing to change.
-    private func waistWarp(hips: HipFollower.Update?, settings: TorsoReshapeSettings) -> ((CIImage) -> CIImage?)? {
+    private func waistWarp(hips: HipFollower.Update?, settings: TorsoReshapeSettings,
+                           sideways: Bool) -> ((CIImage) -> CIImage?)? {
         guard settings.isFollowingHips else {
             guard TorsoWarp.isManualAvailable else {
                 torsoTracking = .unavailable
@@ -524,7 +532,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             return nil
         }
         let center = hips.anchor?.target(offset: settings.manual.followOffset)
-        setFollowedWaist(center)
+        // Only the portrait guide shows where the waist is. Sideways nothing does, so the screen isn't
+        // redrawn every frame for it.
+        setFollowedWaist(sideways ? nil : center)
         torsoTracking = hips.status
         guard let center = center else { return nil }
         let visibility = hips.visibility
@@ -1653,6 +1663,21 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         // A hot phone is slowed a little (24 fps), and more only when it's about to shut the camera off.
         let slowed: Int32? = level == .critical ? 15 : level == .serious ? 24 : nil
         guard slowed != pressureFrameRate else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let current = pressureFrameRate, (slowed ?? Int32.max) > current, now - pressureSlowedAt < Self.pressureHold {
+            // Speeds up only once it has stayed cooler for a while.
+            guard !pressureRecheck else { return }
+            pressureRecheck = true
+            let generation = configureGeneration
+            let wait = Self.pressureHold - (now - pressureSlowedAt) + 0.1
+            queue.asyncAfter(deadline: .now() + wait) { [weak self] in
+                guard let self = self else { return }
+                self.pressureRecheck = false
+                guard self.configureGeneration == generation, let device = self.input?.device else { return }
+                self.relievePressure(on: device)
+            }
+            return
+        }
         if let rate = slowed, !device.activeFormat.videoSupportedFrameRateRanges.contains(where: {
             $0.minFrameRate <= Double(rate) && $0.maxFrameRate >= Double(rate)
         }) { return }
@@ -1666,6 +1691,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 setSteadyFrameRate(device)
             }
             pressureFrameRate = slowed
+            if slowed != nil { pressureSlowedAt = now }
             if let rate = slowed {
                 Diagnostics.step("slowing the camera to \(rate) fps because the phone is warm")
                 emit(.notice("Phone is hot, so the camera slowed to \(rate) fps. Let it cool to get 30 back.", isError: false))
@@ -1700,7 +1726,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     private func setFollowedWaist(_ center: CGPoint?) {
         if let current = followedWaist, let center = center,
-           hypot(current.x - center.x, current.y - center.y) < 0.0018 { return }
+           hypot(current.x - center.x, current.y - center.y) < 0.004 { return }
         guard followedWaist != center else { return }
         followedWaist = center
         emit(.followedWaist(center))
@@ -1731,6 +1757,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private func report(_ error: Error) { emit(.notice(error.localizedDescription, isError: true)) }
 
     private func emit(_ event: CameraEvent) {
+        if case let .notice(message, isError) = event { pcLink.showNotice(message, isError: isError) }
         DispatchQueue.main.async { [weak self] in self?.onEvent?(event) }
     }
 }
