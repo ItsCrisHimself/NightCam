@@ -470,7 +470,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
         // 4K is for the recording and NightCam Viewer. The phone's own preview is worked on at 1080p, which
         // keeps zoom, buttons, settings and the clone quick.
-        if large, recording == nil, activity != .startingVideo, !pcLink.isConnected {
+        // When the phone is hot, the viewer gets HD too: drawing every 4K frame was what pushed a hot phone
+        // past the time it has for each frame, so the picture froze and stuttered.
+        if large, recording == nil, activity != .startingVideo, !pcLink.isConnected || pressureFrameRate != nil {
             source = Self.fitted(source, longSide: Self.previewLongSide)
             pixels = nil
         }
@@ -758,17 +760,18 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
         let renderer = drawContext
         let bounds = image.extent
+        let records = recording != nil || activity == .startingVideo
         drawQueue.async { [weak self] in
             let started = ProcessInfo.processInfo.systemUptime
             renderer.render(image, to: pixels, bounds: bounds, colorSpace: CaptureMedia.colorSpace)
             PerfMeter.shared.time("draw", since: started)
-            self?.drawn(pixels, timestamp: timestamp, turn: turn, generation: generation)
+            self?.drawn(pixels, timestamp: timestamp, turn: turn, generation: generation, records: records)
         }
     }
 
     /// Runs on the draw queue. The preview and the stream take the frame right away; the recording takes it
     /// on the camera queue, in order.
-    private func drawn(_ pixels: CVPixelBuffer, timestamp: CMTime, turn: DeviceTurn, generation: Int) {
+    private func drawn(_ pixels: CVPixelBuffer, timestamp: CMTime, turn: DeviceTurn, generation: Int, records: Bool) {
         drawLock.lock()
         drawsInFlight = max(0, drawsInFlight - 1)
         guard generation == drawGeneration else {
@@ -778,6 +781,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         frames.store(CIImage(cvPixelBuffer: pixels, options: [.colorSpace: CaptureMedia.colorSpace]), turn: turn)
         drawLock.unlock()
         pcLink.offer(pixels)
+        // Only a frame being recorded goes back to the busy camera queue. Sending every one there held each
+        // 4K picture until the camera got to it, which used up the pictures to draw into.
+        guard records else { return }
         queue.async { [self] in
             let size = CGSize(width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels))
             record(at: timestamp, size: size) { recorder in
@@ -1743,12 +1749,15 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             }
             pressureFrameRate = slowed
             if slowed != nil { pressureSlowedAt = now }
+            let fourK = mode == .video && fullResolution
             if let rate = slowed {
                 Diagnostics.step("slowing the camera to \(rate) fps because the phone is warm")
-                emit(.notice("Phone is hot, so the camera slowed to \(rate) fps. Let it cool to get 30 back.", isError: false))
+                let hd = fourK ? " The live view is in HD until it cools; recordings stay 4K." : ""
+                emit(.notice("Phone is hot, so the camera slowed to \(rate) fps.\(hd)", isError: false))
             } else {
                 Diagnostics.step("restoring the camera frame rate")
-                emit(.notice("Phone cooled down. Back to 30 fps.", isError: false))
+                emit(.notice(fourK ? "Phone cooled down. Back to 30 fps and 4K." : "Phone cooled down. Back to 30 fps.",
+                             isError: false))
             }
         } catch { report(error) }
     }

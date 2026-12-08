@@ -301,7 +301,12 @@ final class HipFollower {
     private let analysisQueue = DispatchQueue(label: "com.nightcam.hips", qos: .userInitiated)
     private let locator = HipLocator()
     private var generation = 0
+    /// Guards the two below, which the analysis queue sets. Results wait here for the next camera frame
+    /// instead of in the camera queue's line: when the phone was hot and the camera queue was full, they
+    /// arrived too late to use and the waist kept losing you.
+    private let lock = NSLock()
     private var pending = false
+    private var inbox: (anchor: HipAnchor?, time: Double, ticket: Int)?
     private var nextAnalysis = 0.0
     private var measuredAt = 0.0
     private var lastFrame = 0.0
@@ -323,16 +328,25 @@ final class HipFollower {
         target = nil
         displayed = nil
         visibility = 0
+        lock.lock()
+        inbox = nil
+        lock.unlock()
         analysisQueue.async { [weak self] in self?.locator.reset() }
     }
 
     /// `preferred` is a rough hip position in UI coordinates, used to pick the right person at first.
     func update(_ pixels: CVPixelBuffer, aspect: Double, preferred: CGPoint) -> Update {
         let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        let finished = inbox
+        inbox = nil
+        let busy = pending
+        lock.unlock()
+        if let finished = finished { take(finished) }
         let age = now - measuredAt
         let elapsed = min(0.12, max(1 / 120.0, now - lastFrame))
         lastFrame = now
-        if !pending, now >= nextAnalysis {
+        if !busy, now >= nextAnalysis {
             let prior = age < Self.hold ? target : nil
             analyze(pixels, aspect: aspect, previous: prior, preferred: prior?.joint ??
                     SIMD2(Double(preferred.x), Double(preferred.y)), at: now)
@@ -361,7 +375,9 @@ final class HipFollower {
 
     private func analyze(_ pixels: CVPixelBuffer, aspect: Double, previous: HipAnchor?,
                          preferred: SIMD2<Double>, at time: Double) {
+        lock.lock()
         pending = true
+        lock.unlock()
         nextAnalysis = time + 0.073
         let ticket = generation
         analysisQueue.async { [weak self] in
@@ -370,29 +386,34 @@ final class HipFollower {
             let anchor = self.locator.update(pixels, aspect: aspect, near: preferred, previous: previous, at: time)
             PerfMeter.shared.time("hips.look", since: started)
             if anchor == nil { PerfMeter.shared.count("hips.missed") }
-            self.captureQueue.async {
-                self.pending = false
-                // A look that took a while still counts when the phone is busy.
-                guard self.generation == ticket, let anchor = anchor else { return }
-                guard ProcessInfo.processInfo.systemUptime - time < 0.9 else {
-                    PerfMeter.shared.count("hips.tooLate")
-                    return
-                }
-                if time - self.measuredAt > Self.hold {
-                    self.displayed = nil
-                    self.visibility = 0
-                    self.target = anchor
-                } else if let current = self.target, simd_distance(current.joint, anchor.joint) < 0.04 {
-                    // Close to where you were: averaged with it, which steadies the jitter between looks.
-                    var steadied = anchor
-                    steadied.joint = current.joint + (anchor.joint - current.joint) * 0.55
-                    self.target = steadied
-                } else {
-                    self.target = anchor
-                }
-                self.measuredAt = time
-            }
+            self.lock.lock()
+            self.pending = false
+            self.inbox = (anchor, time, ticket)
+            self.lock.unlock()
         }
+    }
+
+    /// Uses a finished look. Camera queue.
+    private func take(_ look: (anchor: HipAnchor?, time: Double, ticket: Int)) {
+        guard look.ticket == generation, let anchor = look.anchor else { return }
+        // A look that took a while still counts when the phone is busy.
+        guard ProcessInfo.processInfo.systemUptime - look.time < 0.9 else {
+            PerfMeter.shared.count("hips.tooLate")
+            return
+        }
+        if look.time - measuredAt > Self.hold {
+            displayed = nil
+            visibility = 0
+            target = anchor
+        } else if let current = target, simd_distance(current.joint, anchor.joint) < 0.04 {
+            // Close to where you were: averaged with it, which steadies the jitter between looks.
+            var steadied = anchor
+            steadied.joint = current.joint + (anchor.joint - current.joint) * 0.55
+            target = steadied
+        } else {
+            target = anchor
+        }
+        measuredAt = look.time
     }
 
     /// Finds the hips in a still photo, starting from the live preview's last position when it matches.
