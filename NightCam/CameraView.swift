@@ -100,6 +100,11 @@ final class CameraModel: ObservableObject {
         savedLooks.removeAll { $0.id == saved.id }
     }
 
+    /// Starts the search for your hips over.
+    func findHipsAgain() {
+        engine.restartHipSearch()
+    }
+
     /// The filter's name, numbered if that name is taken.
     var suggestedLookName: String {
         let base = look.filter.rawValue
@@ -949,6 +954,7 @@ struct CameraView: View {
         camera.reshape.manual.width = defaults.width
         camera.reshape.manual.height = defaults.height
         camera.reshape.manual.followOffset = defaults.followOffset
+        camera.findHipsAgain()
     }
 
     private var depthReadout: some View {

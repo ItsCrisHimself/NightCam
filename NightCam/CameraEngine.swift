@@ -86,6 +86,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var configureGeneration = 0
     /// Frames until the camera's settings are next noted for the lag measurements.
     private var infoCountdown = 0
+    /// Whether the last frame followed your hips, so turning the waist back on starts the search over.
+    private var followedHipsLastFrame = false
     private var lidarFramesArrived = false
     private var lidarRestarted = false
     private var lastDepthFrame = 0.0
@@ -293,6 +295,13 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
     }
 
+    /// Looks for you afresh, after the waist's place or size is reset.
+    func restartHipSearch() {
+        queue.async { [self] in
+            if reshape.strength > 0 { resetTorsoTracking() }
+        }
+    }
+
     func setRetouch(_ settings: RetouchSettings) {
         queue.async { [self] in
             retouch = settings
@@ -479,6 +488,12 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         // Sideways, the waist follows your hips and keeps the size it had on your body.
         let body = turn.isSideways ? reshape.turnedSideways(for: source.extent.size) : reshape
         let following = mode.supportsReshape && body.isFollowingHips
+        // Turning the waist (or Follow hips) back on looks for you afresh, so a reset really starts over.
+        // Sideways always follows your hips, so this is checked here and not only when a setting changes.
+        if following != followedHipsLastFrame {
+            followedHipsLastFrame = following
+            if following { resetTorsoTracking() }
+        }
         let cloning = mode == .video && (cloneCapturing || !clonePlayers.isEmpty)
         let retouching = mode.supportsReshape && retouch.isOn && Retouch.isAvailable
         // Finding you, your hips and your face uses a smaller copy of a 4K frame.
@@ -536,6 +551,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 "followHips": following,
                 "retouch": retouching,
                 "filter": look.filter.rawValue,
+                "strength": (reshape.strength * 100).rounded() / 100,
+                "lowPower": ProcessInfo.processInfo.isLowPowerModeEnabled,
                 "fps": Int(pressureFrameRate ?? 30),
                 "pressure": input?.device.systemPressureState.level.rawValue ?? "none"
             ])
@@ -569,10 +586,12 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 return nil
             }
             torsoTracking = .off
+            PerfMeter.shared.count("waist.fixed")
             return { TorsoWarp.applyManual(to: $0, settings: settings) }
         }
         guard TorsoWarp.isManualAvailable, let hips = hips else {
             torsoTracking = .unavailable
+            PerfMeter.shared.count("waist.none")
             return nil
         }
         let center = hips.anchor?.target(offset: settings.manual.followOffset)
@@ -580,8 +599,18 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         // redrawn every frame for it.
         setFollowedWaist(sideways ? nil : center)
         torsoTracking = hips.status
-        guard let center = center else { return nil }
+        guard let center = center else {
+            PerfMeter.shared.count("waist.none")
+            return nil
+        }
         let visibility = hips.visibility
+        // For the lag log: where the waist edit is, how strong, and how big (fractions of the frame).
+        PerfMeter.shared.count("waist.on")
+        PerfMeter.shared.sample("waist.x", Double(center.x))
+        PerfMeter.shared.sample("waist.y", Double(center.y))
+        PerfMeter.shared.sample("waist.amount", settings.strength * visibility)
+        PerfMeter.shared.sample("waist.width", settings.manual.width)
+        PerfMeter.shared.sample("waist.height", settings.manual.height)
         return { TorsoWarp.applyManual(to: $0, settings: settings, following: center, visibility: visibility) }
     }
 

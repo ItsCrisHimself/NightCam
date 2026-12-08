@@ -1,8 +1,8 @@
 import Foundation
 
 /// Counts and times what the phone does each second, so a stall can be traced to the camera, body tracking,
-/// drawing, the screen, or the stream. Only numbers; they go to NightCam Viewer over the cable while it's
-/// connected, and nowhere else.
+/// drawing, the screen, or the stream, and notes where the waist edit is. Only numbers, never pictures; they
+/// go to NightCam Viewer over the cable while it's connected, and nowhere else.
 final class PerfMeter {
     static let shared = PerfMeter()
 
@@ -12,9 +12,17 @@ final class PerfMeter {
         var longest = 0.0
     }
 
+    private struct Spread {
+        var total = 0.0
+        var count = 0
+        var lowest = Double.infinity
+        var highest = -Double.infinity
+    }
+
     private let lock = NSLock()
     private var counts = [String: Int]()
     private var timings = [String: Timing]()
+    private var samples = [String: Spread]()
     private var info = [String: Any]()
     private var timer: DispatchSourceTimer?
     private let timerQueue = DispatchQueue(label: "com.nightcam.perf", qos: .utility)
@@ -33,6 +41,19 @@ final class PerfMeter {
         timing.count += 1
         timing.longest = max(timing.longest, milliseconds)
         timings[key] = timing
+        lock.unlock()
+    }
+
+    /// Records a value under `key`, such as where your hips are: the average, lowest and highest are reported.
+    func sample(_ key: String, _ value: Double) {
+        guard value.isFinite else { return }
+        lock.lock()
+        var spread = samples[key] ?? Spread()
+        spread.total += value
+        spread.count += 1
+        spread.lowest = min(spread.lowest, value)
+        spread.highest = max(spread.highest, value)
+        samples[key] = spread
         lock.unlock()
     }
 
@@ -65,10 +86,17 @@ final class PerfMeter {
         lock.lock()
         let counted = counts
         let timed = timings
+        let sampled = samples
         let described = info
         counts = [:]
         timings = [:]
+        samples = [:]
         lock.unlock()
+        var values = [String: Any]()
+        for (key, spread) in sampled where spread.count > 0 {
+            values[key] = ["avg": Self.fine(spread.total / Double(spread.count)), "min": Self.fine(spread.lowest),
+                           "max": Self.fine(spread.highest), "n": spread.count]
+        }
         var ms = [String: Any]()
         for (key, timing) in timed where timing.count > 0 {
             ms[key] = ["avg": Self.rounded(timing.total / Double(timing.count)), "max": Self.rounded(timing.longest),
@@ -80,11 +108,14 @@ final class PerfMeter {
             "memoryMB": Self.memoryMB(),
             "count": counted,
             "ms": ms,
+            "values": values,
             "info": described
         ]
     }
 
     private static func rounded(_ value: Double) -> Double { (value * 10).rounded() / 10 }
+
+    private static func fine(_ value: Double) -> Double { (value * 1000).rounded() / 1000 }
 
     private static var thermalName: String {
         switch ProcessInfo.processInfo.thermalState {

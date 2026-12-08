@@ -42,6 +42,16 @@ private final class HipLocator {
         case hips, root, leftHip, rightHip, legs
     }
 
+    /// A body Vision found, with its hip center.
+    private struct Option {
+        let body: Body
+        let found: [Estimate: Joint]
+        let kind: Estimate
+        let hip: Joint
+        /// How tall the body is, as a fraction of the frame's height.
+        let size: Double
+    }
+
     private let pose = VNDetectHumanBodyPoseRequest()
     /// Where you were last seen, with room to move. Vision looks there first, so you fill more of what it
     /// sees, which finds you far more surely from across the room and at the edges of the picture.
@@ -54,6 +64,13 @@ private final class HipLocator {
     private var liftMisses = 0
     private var seed: (pixels: CVPixelBuffer, anchor: HipAnchor, time: Double)?
     private var motion: (handler: VNSequenceRequestHandler, request: VNTrackObjectRequest)?
+    /// Looks so far, for the check of the whole picture about once a second.
+    private var looks = 0
+    /// How tall the followed body is, as a fraction of the frame's height.
+    private var followedSize = 0.0
+    /// Someone clearly bigger than the followed body, and how many checks in a row found them there.
+    private var rival: (position: SIMD2<Double>, seen: Int)?
+    private static let checkEvery = 12
 
     func reset() {
         focus = nil
@@ -62,16 +79,29 @@ private final class HipLocator {
         liftMisses = 0
         seed = nil
         motion = nil
+        looks = 0
+        followedSize = 0
+        rival = nil
     }
 
     /// `previous` is where you were last found, when that was recent.
     func locate(in image: CIImage, aspect: Double, near preferred: SIMD2<Double>, previous: HipAnchor?) -> HipAnchor? {
+        looks += 1
+        var everyone: [Body]?
+        if let previous = previous, looks % Self.checkEvery == 0 {
+            // About once a second the whole picture is checked too, not just the area around who's followed,
+            // so the waist can't stay stuck on something else while you stand outside that area.
+            let all = bodies(in: image, region: nil)
+            everyone = all
+            PerfMeter.shared.count("hips.checks")
+            if let anchor = bigger(than: previous, in: all, aspect: aspect) { return anchor }
+        }
         if let region = focus,
            let anchor = choose(bodies(in: image, region: region), aspect: aspect, near: preferred, previous: previous) {
             return anchor
         }
         focus = nil
-        return choose(bodies(in: image, region: nil), aspect: aspect, near: preferred, previous: previous)
+        return choose(everyone ?? bodies(in: image, region: nil), aspect: aspect, near: preferred, previous: previous)
     }
 
     func update(_ pixels: CVPixelBuffer, aspect: Double, near preferred: SIMD2<Double>,
@@ -113,6 +143,7 @@ private final class HipLocator {
         motion.request.inputObservation = hit
         var anchor = seed.anchor
         anchor.joint = center
+        PerfMeter.shared.count("hips.by.motion")
         return anchor
     }
 
@@ -153,31 +184,90 @@ private final class HipLocator {
 
     private func choose(_ bodies: [Body], aspect: Double, near preferred: SIMD2<Double>,
                         previous: HipAnchor?) -> HipAnchor? {
-        var options = [(body: Body, found: [Estimate: Joint], hip: Joint)]()
-        for body in bodies {
-            let found = estimates(of: body)
-            if let hip = hipCenter(from: found) { options.append((body: body, found: found, hip: hip)) }
-        }
+        PerfMeter.shared.sample("hips.bodies", Double(bodies.count))
+        let options = bodies.compactMap { measured($0) }
         guard !options.isEmpty else { return nil }
         // With one person in view there's no one to mix you up with, so you're followed wherever you go and
         // only a wild jump is doubted. With more people, the one nearest where you were is kept.
         let reach = previous == nil ? Double.infinity : options.count == 1 ? 0.45 : 0.25
-        var best: (body: Body, found: [Estimate: Joint], hip: Joint)?
+        var best: Option?
         var bestScore = -Double.infinity
         for option in options {
             let distance = simd_distance(option.hip.position, preferred)
             guard distance < reach else { continue }
-            let score = option.hip.confidence - distance * (previous == nil ? 1.45 : 3.4)
+            // Starting out, the biggest body counts for more than the one nearest the middle: you're the one
+            // nearest the camera, not a reflection, a picture or a screen.
+            let score = previous == nil
+                ? option.hip.confidence - distance * 1.45 + min(1, option.size) * 1.2
+                : option.hip.confidence - distance * 3.4
             if score > bestScore {
                 best = option
                 bestScore = score
             }
         }
         guard let chosen = best else { return nil }
+        return adopt(chosen, aspect: aspect, previous: previous)
+    }
+
+    private func measured(_ body: Body) -> Option? {
+        let found = estimates(of: body)
+        guard let hip = hipCenter(from: found) else { return nil }
+        return Option(body: body, found: found, kind: hip.kind, hip: hip.joint, size: Self.size(of: body))
+    }
+
+    private func adopt(_ chosen: Option, aspect: Double, previous: HipAnchor?) -> HipAnchor {
         learn(from: chosen.found)
         learnLift(from: chosen.body, hip: chosen.hip.position)
         focus = Self.focusRegion(around: chosen.body, aspect: aspect)
-        return HipAnchor(joint: chosen.hip.position, waistLift: lift ?? previous?.waistLift ?? 0.035, aspect: aspect)
+        followedSize = chosen.size
+        let anchor = HipAnchor(joint: chosen.hip.position, waistLift: lift ?? previous?.waistLift ?? 0.035, aspect: aspect)
+        // For the lag log: where your hips are and how big you are in the picture, as numbers.
+        PerfMeter.shared.count("hips.by.\(chosen.kind)")
+        PerfMeter.shared.sample("hips.x", chosen.hip.position.x)
+        PerfMeter.shared.sample("hips.y", chosen.hip.position.y)
+        PerfMeter.shared.sample("hips.sure", chosen.hip.confidence)
+        PerfMeter.shared.sample("hips.size", chosen.size)
+        PerfMeter.shared.sample("hips.lift", anchor.waistLift)
+        return anchor
+    }
+
+    /// Someone clearly bigger than the one followed, found there on two checks in a row, is taken to be you:
+    /// you're the one nearest the camera. Otherwise the waist could stay on a reflection, a picture or a
+    /// screen while you stood somewhere else.
+    private func bigger(than previous: HipAnchor, in bodies: [Body], aspect: Double) -> HipAnchor? {
+        var biggest: Option?
+        for body in bodies {
+            guard let option = measured(body), option.hip.confidence >= 0.3 else { continue }
+            if option.size > (biggest?.size ?? 0) { biggest = option }
+        }
+        guard followedSize > 0, let big = biggest, big.size > followedSize * 1.4,
+              simd_distance(big.hip.position, previous.joint) > 0.1 else {
+            rival = nil
+            return nil
+        }
+        let seen = rival.map { simd_distance($0.position, big.hip.position) < 0.15 ? $0.seen + 1 : 1 } ?? 1
+        guard seen >= 2 else {
+            rival = (big.hip.position, seen)
+            return nil
+        }
+        rival = nil
+        // Someone else: what was learned about the other body doesn't fit.
+        corrections = [:]
+        lift = nil
+        liftMisses = 0
+        PerfMeter.shared.count("hips.switched")
+        return adopt(big, aspect: aspect, previous: nil)
+    }
+
+    /// How tall a body is, from its highest to its lowest joint, as a fraction of the frame's height.
+    private static func size(of body: Body) -> Double {
+        var top = 1.0
+        var bottom = 0.0
+        for joint in body.joints.values where joint.confidence >= 0.15 {
+            top = min(top, joint.position.y)
+            bottom = max(bottom, joint.position.y)
+        }
+        return max(0, bottom - top)
     }
 
     private func estimates(of body: Body) -> [Estimate: Joint] {
@@ -203,17 +293,17 @@ private final class HipLocator {
 
     /// Both hips when they're seen. Otherwise a fallback, moved by what it was last off by, so the waist
     /// stays put when it takes over.
-    private func hipCenter(from found: [Estimate: Joint]) -> Joint? {
-        if let hips = found[.hips] { return hips }
+    private func hipCenter(from found: [Estimate: Joint]) -> (kind: Estimate, joint: Joint)? {
+        if let hips = found[.hips] { return (.hips, hips) }
         let corrected: [Estimate] = [.root, .leftHip, .rightHip, .legs]
         for estimate in corrected {
             if let value = found[estimate], let correction = corrections[estimate] {
-                return Joint(position: value.position + correction, confidence: value.confidence)
+                return (estimate, Joint(position: value.position + correction, confidence: value.confidence))
             }
         }
         let plain: [Estimate] = [.root, .legs, .leftHip, .rightHip]
         for estimate in plain {
-            if let value = found[estimate] { return value }
+            if let value = found[estimate] { return (estimate, value) }
         }
         return nil
     }
