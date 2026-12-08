@@ -28,6 +28,16 @@ sealed class ViewerWindow : Window
     PhoneStatus status = PhoneStatus.Idle;
     WindowState stateBeforeFullScreen = WindowState.Normal;
 
+    // The session log: once a second, what arrived over the cable, what this PC drew, and what the phone
+    // measured, so a freeze can be traced to the phone, the cable or the PC. It stays on this PC.
+    readonly object statsLock = new();
+    readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+    int arrived, arrivedKeys, droppedChunks, keyRequests;
+    long arrivedBytes;
+    double lastArrival = -1, maxArrivalGap;
+    string? phoneStats;
+    StreamWriter? log;
+
     public ViewerWindow()
     {
         Title = "NightCam Viewer";
@@ -52,6 +62,10 @@ sealed class ViewerWindow : Window
         });
         link.NoticeReceived += (text, error) => Dispatcher.InvokeAsync(() => Post(new { kind = "notice", text, error }));
         link.VideoReceived += OnVideo;
+        link.StatsReceived += json =>
+        {
+            lock (statsLock) phoneStats = json;
+        };
 
         SourceInitialized += (_, _) =>
         {
@@ -60,7 +74,11 @@ sealed class ViewerWindow : Window
             DwmSetWindowAttribute(new WindowInteropHelper(this).Handle, 20, ref dark, sizeof(int));
         };
         Loaded += async (_, _) => await StartPage();
-        Closed += (_, _) => link.Stop();
+        Closed += (_, _) =>
+        {
+            link.Stop();
+            log?.Dispose();
+        };
     }
 
     bool IsFullScreen => WindowStyle == WindowStyle.None;
@@ -150,7 +168,10 @@ sealed class ViewerWindow : Window
 #endif
                 break;
             case "key":
-                link.RequestKeyFrame();
+                RequestKeyFrame();
+                break;
+            case "stats":
+                WriteStats(e.WebMessageAsJson);
                 break;
             case "fullscreen":
                 ToggleFullScreen();
@@ -200,9 +221,61 @@ sealed class ViewerWindow : Window
         web.CoreWebView2?.PostWebMessageAsJson(JsonSerializer.Serialize(message));
     }
 
+    void RequestKeyFrame()
+    {
+        lock (statsLock) keyRequests++;
+        link.RequestKeyFrame();
+    }
+
+    static string LogFolder => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NightCamViewer", "logs");
+
+    /// One line per second while connected. Logs older than two weeks are removed.
+    void WriteStats(string pageJson)
+    {
+        string pc;
+        string? phone;
+        lock (statsLock)
+        {
+            pc = $"{{\"arrived\":{arrived},\"keys\":{arrivedKeys},\"kB\":{arrivedBytes / 1024},\"maxGapMs\":{Math.Round(maxArrivalGap)},\"dropped\":{droppedChunks},\"keyRequests\":{keyRequests}}}";
+            phone = phoneStats;
+            phoneStats = null;
+            arrived = arrivedKeys = droppedChunks = keyRequests = 0;
+            arrivedBytes = 0;
+            maxArrivalGap = 0;
+        }
+        if (state != nameof(LinkState.Connected)) return;
+        try
+        {
+            if (log is null)
+            {
+                Directory.CreateDirectory(LogFolder);
+                foreach (var old in Directory.GetFiles(LogFolder, "viewer-*.log"))
+                {
+                    if (File.GetLastWriteTime(old) < DateTime.Now.AddDays(-14)) File.Delete(old);
+                }
+                log = new StreamWriter(Path.Combine(LogFolder, $"viewer-{DateTime.Now:yyyyMMdd-HHmmss}.log")) { AutoFlush = true };
+            }
+            log.WriteLine($"{{\"time\":\"{DateTime.Now:HH:mm:ss}\",\"pc\":{pc},\"page\":{pageJson},\"phone\":{phone ?? "null"}}}");
+        }
+        catch (Exception error)
+        {
+            DebugLog("log failed: " + error.Message);
+        }
+    }
+
     // Runs on the link's thread. Frames are handed to the page on the window's thread in arrival order.
     void OnVideo(VideoChunk chunk)
     {
+        lock (statsLock)
+        {
+            double now = clock.Elapsed.TotalMilliseconds;
+            if (lastArrival >= 0) maxArrivalGap = Math.Max(maxArrivalGap, now - lastArrival);
+            lastArrival = now;
+            arrived++;
+            if (chunk.Key) arrivedKeys++;
+            arrivedBytes += chunk.Length;
+        }
         if (chunks.Count > 20) Dispatcher.InvokeAsync(DropQueuedVideo, DispatcherPriority.Send);
         chunks.Enqueue(chunk);
         if (Interlocked.Exchange(ref pumpQueued, 1) == 0)
@@ -226,7 +299,7 @@ sealed class ViewerWindow : Window
             {
                 DebugLog("deliver failed: " + error);
                 skipToKey = true;
-                link.RequestKeyFrame();
+                RequestKeyFrame();
             }
             finally
             {
@@ -249,8 +322,14 @@ sealed class ViewerWindow : Window
     void DropQueuedVideo()
     {
         skipToKey = true;
-        while (chunks.TryDequeue(out var chunk)) ArrayPool<byte>.Shared.Return(chunk.Buffer);
-        if (state == nameof(LinkState.Connected)) link.RequestKeyFrame();
+        int dropped = 0;
+        while (chunks.TryDequeue(out var chunk))
+        {
+            ArrayPool<byte>.Shared.Return(chunk.Buffer);
+            dropped++;
+        }
+        lock (statsLock) droppedChunks += dropped;
+        if (state == nameof(LinkState.Connected)) RequestKeyFrame();
     }
 
     [System.Diagnostics.Conditional("DEBUG")]

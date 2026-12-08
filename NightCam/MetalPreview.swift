@@ -78,6 +78,8 @@ struct MetalPreview: UIViewRepresentable {
         private var displayedSize: CGSize = .zero
         private var displayedFraming: ViewfinderFraming?
         private var displayedScreen = DeviceTurn.portrait
+        /// When the screen last asked for a frame. A long gap means the main thread was stuck.
+        private var lastCall = 0.0
 
         init(device: MTLDevice?, frames: PreviewFrames, framing: ViewfinderFraming) {
             queue = device?.makeCommandQueue()
@@ -89,6 +91,9 @@ struct MetalPreview: UIViewRepresentable {
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
         func draw(in view: MTKView) {
+            let now = ProcessInfo.processInfo.systemUptime
+            if lastCall > 0, now - lastCall < 5 { PerfMeter.shared.time("screen.gap", milliseconds: (now - lastCall) * 1000) }
+            lastCall = now
             let screen = DeviceTurn(interface: view.window?.windowScene?.interfaceOrientation ?? .portrait)
             let stored = frames.current()
             let size = view.drawableSize
@@ -129,6 +134,7 @@ struct MetalPreview: UIViewRepresentable {
             }
             buffer.present(drawable)
             buffer.commit()
+            PerfMeter.shared.count("screen.shown")
         }
     }
 }

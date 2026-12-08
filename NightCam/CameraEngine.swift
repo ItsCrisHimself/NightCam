@@ -84,6 +84,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     /// makes the picture hitch.
     private static let pressureHold = 20.0
     private var configureGeneration = 0
+    /// Frames until the camera's settings are next noted for the lag measurements.
+    private var infoCountdown = 0
     private var lidarFramesArrived = false
     private var lidarRestarted = false
     private var lastDepthFrame = 0.0
@@ -153,6 +155,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     override init() {
         super.init()
+        // Once a second, what the phone did goes to NightCam Viewer (when it's connected), which logs it on the
+        // PC so a stall can be traced.
+        PerfMeter.shared.start { [weak self] report in self?.pcLink.sendStats(report) }
         videoOutput.setSampleBufferDelegate(self, queue: queue)
         videoOutput.alwaysDiscardsLateVideoFrames = true
         audioOutput.setSampleBufferDelegate(self, queue: queue)
@@ -433,6 +438,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             return
         }
         guard mode != .lidar, let cameraPixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let workStarted = ProcessInfo.processInfo.systemUptime
+        PerfMeter.shared.count("camera.frames")
+        defer { PerfMeter.shared.time("camera.work", since: workStarted) }
         let cameraImage = CIImage(cvPixelBuffer: cameraPixels)
         updateFrameSize(cameraImage.extent.size)
         let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
@@ -511,8 +519,42 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 if let matte = matte, look.needsPersonMatte { filterMatte = CloneKernels.bothPeople(matte, clone: clones) }
             }
         }
+        infoCountdown -= 1
+        if infoCountdown <= 0 {
+            infoCountdown = 30
+            PerfMeter.shared.setInfo([
+                "mode": mode.rawValue,
+                "camera": "\(Int(cameraImage.extent.width))x\(Int(cameraImage.extent.height))",
+                "worked": "\(Int(source.extent.width))x\(Int(source.extent.height))",
+                "sideways": turn.isSideways,
+                "clones": clonePlayers.count,
+                "cloneCapturing": cloneCapturing,
+                "recording": recording != nil,
+                "viewer": pcLink.isConnected,
+                "followHips": following,
+                "retouch": retouching,
+                "filter": look.filter.rawValue,
+                "fps": Int(pressureFrameRate ?? 30),
+                "pressure": input?.device.systemPressureState.level.rawValue ?? "none"
+            ])
+        }
         publishFrame(look.apply(to: scene, personMatte: filterMatte, grainPhase: grainPhase(at: timestamp)),
                      timestamp: timestamp, turn: turn)
+    }
+
+    /// Frames the camera threw away, and why, for the lag measurements.
+    func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        guard output === videoOutput else { return }
+        let reason = CMGetAttachment(sampleBuffer, key: kCMSampleBufferAttachmentKey_DroppedFrameReason,
+                                     attachmentModeOut: nil) as? String
+        if reason == (kCMSampleBufferDroppedFrameReason_FrameWasLate as String) {
+            PerfMeter.shared.count("camera.droppedLate")
+        } else if reason == (kCMSampleBufferDroppedFrameReason_OutOfBuffers as String) {
+            PerfMeter.shared.count("camera.droppedNoBuffers")
+        } else {
+            PerfMeter.shared.count("camera.droppedOther")
+        }
     }
 
     /// The waist edit for this frame, applied the same way to the picture and to the person matte. Nil when
@@ -676,6 +718,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         guard required || look.needsPersonMatte else { return nil }
         let matte = liveMatte ?? PersonMatte(quality: .balanced)
         liveMatte = matte
+        let started = ProcessInfo.processInfo.systemUptime
+        defer { PerfMeter.shared.time("matte", since: started) }
         return matte.mask(for: image, pixels: pixels)
     }
 
@@ -704,7 +748,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         if !busy { drawsInFlight += 1 }
         let generation = drawGeneration
         drawLock.unlock()
-        guard !busy else { return }
+        guard !busy else {
+            PerfMeter.shared.count("draw.skipped")
+            return
+        }
         guard let pixels = drawBuffer(for: image.extent) else {
             finishedDraw()
             return
@@ -712,7 +759,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         let renderer = drawContext
         let bounds = image.extent
         drawQueue.async { [weak self] in
+            let started = ProcessInfo.processInfo.systemUptime
             renderer.render(image, to: pixels, bounds: bounds, colorSpace: CaptureMedia.colorSpace)
+            PerfMeter.shared.time("draw", since: started)
             self?.drawn(pixels, timestamp: timestamp, turn: turn, generation: generation)
         }
     }
@@ -1593,6 +1642,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     /// Every clone in one picture, newer clones in front of older ones.
     private func stackedClones(at time: Double, size: CGSize) -> CIImage? {
+        let started = ProcessInfo.processInfo.systemUptime
+        defer { PerfMeter.shared.time("clones", since: started) }
         var stack: CIImage?
         for player in clonePlayers {
             // Each clone is asked for a frame every time, so all of them keep the same time.

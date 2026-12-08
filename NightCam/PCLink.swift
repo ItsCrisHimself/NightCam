@@ -25,7 +25,7 @@ final class PCLink {
     }
 
     private enum Message: UInt8 {
-        case hello = 0, status = 2, video = 3, notice = 4
+        case hello = 0, status = 2, video = 3, notice = 4, stats = 5
     }
 
     private static let frameInterval = 1.0 / 30
@@ -152,7 +152,9 @@ final class PCLink {
         if inFlight >= Self.maxInFlight, now - lastFrame > 1.0, !sending {
             inFlight = 0
             stalled = true
+            PerfMeter.shared.count("stream.encoderStalled")
         }
+        if connected, inFlight >= Self.maxInFlight { PerfMeter.shared.count("stream.busy") }
         guard connected, inFlight < Self.maxInFlight, now - lastFrame >= Self.frameInterval * 0.9 else {
             lock.unlock()
             return
@@ -173,6 +175,15 @@ final class PCLink {
         lock.lock()
         inFlight = max(0, inFlight - 1)
         lock.unlock()
+    }
+
+    /// The last second's lag measurements, for the viewer's log on the PC.
+    func sendStats(_ stats: [String: Any]) {
+        queue.async { [self] in
+            guard client >= 0, JSONSerialization.isValidJSONObject(stats),
+                  let data = try? JSONSerialization.data(withJSONObject: stats) else { return }
+            send(.stats, data)
+        }
     }
 
     /// Shows a message on the viewer for a few seconds, like the phone's own notices.
@@ -250,7 +261,10 @@ final class PCLink {
             dropViewer()
             return
         }
-        if count > 0, bytes[0..<count].contains(1) { needsKeyFrame = true }
+        if count > 0, bytes[0..<count].contains(1) {
+            needsKeyFrame = true
+            PerfMeter.shared.count("stream.keyRequests")
+        }
     }
 
     private func sendStatus() {
@@ -275,11 +289,13 @@ final class PCLink {
         lock.unlock()
         if restart {
             Diagnostics.step("restarting the USB viewer encoder after it stopped answering")
+            PerfMeter.shared.count("stream.restart")
             endSession()
         }
         // Waited too long behind a slow viewer: skipped, and the next frame is a keyframe.
         if ProcessInfo.processInfo.systemUptime - time > Self.staleAfter {
             needsKeyFrame = true
+            PerfMeter.shared.count("stream.staleBeforeEncode")
             return false
         }
         let image: CIImage
@@ -340,7 +356,9 @@ final class PCLink {
         guard generation == sessionGeneration else { return }
         // The encoder is done with it. Sending is apart, so a slow cable never looks like a stuck encoder.
         finishedFrame()
+        PerfMeter.shared.time("stream.encode", since: time)
         guard status == noErr, let sample = sample, client >= 0 else {
+            if status != noErr { PerfMeter.shared.count("stream.failed") }
             needsKeyFrame = true
             if status != noErr {
                 failedFrames += 1
@@ -359,16 +377,22 @@ final class PCLink {
         let key = (payload.first ?? 0) & 1 != 0
         if key {
             droppingUntilKey = false
+            PerfMeter.shared.count("stream.keys")
         } else if droppingUntilKey || ProcessInfo.processInfo.systemUptime - time > Self.staleAfter {
             // Behind a slow viewer: dropped instead of sent late, and a keyframe lets it pick up again.
             droppingUntilKey = true
             needsKeyFrame = true
+            PerfMeter.shared.count("stream.dropped")
             return
         }
         lock.lock()
         sending = true
         lock.unlock()
+        let sendStarted = ProcessInfo.processInfo.systemUptime
         send(.video, payload)
+        PerfMeter.shared.time("stream.send", since: sendStarted)
+        PerfMeter.shared.count("stream.sent")
+        PerfMeter.shared.count("stream.bytes", payload.count)
         lock.lock()
         sending = false
         lock.unlock()

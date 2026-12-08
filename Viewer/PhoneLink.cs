@@ -54,6 +54,8 @@ sealed class PhoneLink
     public event Action<PhoneStatus>? StatusChanged;
     /// A message the phone shows, such as a clone being placed or the phone getting hot.
     public event Action<string, bool>? NoticeReceived;
+    /// The phone's lag measurements for the last second, as JSON.
+    public event Action<string>? StatsReceived;
     /// Called on the link's own thread.
     public event Action<VideoChunk>? VideoReceived;
 
@@ -167,6 +169,9 @@ sealed class PhoneLink
                             break;
                         case 2:
                             StatusChanged?.Invoke(PhoneStatus.Parse(payload.AsMemory(0, length)));
+                            break;
+                        case 5 when StatsReceived is { } stats:
+                            stats(System.Text.Encoding.UTF8.GetString(payload, 0, length));
                             break;
                         case 4 when NoticeReceived is { } notice:
                             if (ParseNotice(payload.AsMemory(0, length)) is { } parsed) notice(parsed.Text, parsed.Error);

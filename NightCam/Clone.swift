@@ -215,6 +215,8 @@ private final class CloneStream {
     private var current: CIImage?
 
     init?(clip: CloneClip) {
+        let started = ProcessInfo.processInfo.systemUptime
+        defer { PerfMeter.shared.time("clone.open", since: started) }
         let asset = AVURLAsset(url: clip.url)
         guard let track = asset.tracks(withMediaType: .video).first,
               let reader = try? AVAssetReader(asset: asset) else { return nil }
@@ -293,7 +295,7 @@ final class ClonePlayer {
         position += step
         if once || clip.loopEnd < Self.blend * 2 {
             // A recording starts every clone together, so it doesn't wait for the background.
-            if main == nil { main = takeOpened() ?? CloneStream(clip: clip) }
+            if main == nil { main = takeOpened() ?? openNow() }
             return main?.image(at: min(position, clip.duration))
         }
         let blendStart = clip.loopEnd - Self.blend
@@ -315,7 +317,7 @@ final class ClonePlayer {
         if next == nil, position > blendStart - 1.5 { prepare() }
         guard let current = main?.image(at: position) else { return nil }
         guard position > blendStart else { return current }
-        if next == nil { next = takeOpened() ?? CloneStream(clip: clip) }
+        if next == nil { next = takeOpened() ?? openNow() }
         guard let start = next?.image(at: position - blendStart) else { return current }
         let amount = min(1, (position - blendStart) / Self.blend)
         return current.applyingFilter("CIDissolveTransition", parameters: [
@@ -343,6 +345,12 @@ final class ClonePlayer {
             }
             self.lock.unlock()
         }
+    }
+
+    /// Opens the video on the camera queue, when it wasn't ready from the background in time.
+    private func openNow() -> CloneStream? {
+        PerfMeter.shared.count("clone.openedOnCamera")
+        return CloneStream(clip: clip)
     }
 
     private func takeOpened() -> CloneStream? {

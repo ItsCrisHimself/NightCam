@@ -343,6 +343,7 @@ final class HipFollower {
         visibility += (desired - visibility) * (1 - exp(-elapsed / 0.08))
         guard let target = target, visibility > 0.012 else {
             displayed = nil
+            PerfMeter.shared.count("hips.lost")
             return Update(anchor: nil, visibility: 0, status: .searching)
         }
         var position = displayed ?? target
@@ -354,6 +355,7 @@ final class HipFollower {
         position.joint += delta * (settle * (1 - exp(-elapsed / response)))
         position.waistLift += (target.waistLift - position.waistLift) * (1 - exp(-elapsed / 0.4))
         displayed = position
+        PerfMeter.shared.count(age < 0.9 ? "hips.tracking" : "hips.holding")
         return Update(anchor: position, visibility: visibility, status: age < 0.9 ? .tracking : .searching)
     }
 
@@ -364,12 +366,18 @@ final class HipFollower {
         let ticket = generation
         analysisQueue.async { [weak self] in
             guard let self = self else { return }
+            let started = ProcessInfo.processInfo.systemUptime
             let anchor = self.locator.update(pixels, aspect: aspect, near: preferred, previous: previous, at: time)
+            PerfMeter.shared.time("hips.look", since: started)
+            if anchor == nil { PerfMeter.shared.count("hips.missed") }
             self.captureQueue.async {
                 self.pending = false
                 // A look that took a while still counts when the phone is busy.
-                guard self.generation == ticket, let anchor = anchor,
-                      ProcessInfo.processInfo.systemUptime - time < 0.9 else { return }
+                guard self.generation == ticket, let anchor = anchor else { return }
+                guard ProcessInfo.processInfo.systemUptime - time < 0.9 else {
+                    PerfMeter.shared.count("hips.tooLate")
+                    return
+                }
                 if time - self.measuredAt > Self.hold {
                     self.displayed = nil
                     self.visibility = 0

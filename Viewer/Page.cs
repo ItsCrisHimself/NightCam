@@ -70,6 +70,9 @@ const turnedAt = new Map();
 // The newest decoded picture, drawn at the screen's next refresh. Older ones are skipped, never queued.
 let pending = null, paintQueued = false;
 let lastKeyRequest = 0;
+// Measured each second for the viewer's log, so a freeze can be traced to the phone, the cable or this PC.
+let stats = { decoded: 0, painted: 0, maxPaintGap: 0, maxDecodeQueue: 0, skippedWaiting: 0, keyRequests: 0 };
+let lastPaint = 0;
 
 // After a missed frame the decoder can only go on from a keyframe, so the phone is asked for one right away
 // instead of the picture freezing until the next regular one.
@@ -77,6 +80,7 @@ function requestKey() {
   const now = performance.now();
   if (now - lastKeyRequest < 250) return;
   lastKeyRequest = now;
+  stats.keyRequests++;
   host.postMessage({ kind: "key" });
 }
 
@@ -122,7 +126,8 @@ function onVideo(bytes, key, timestamp, turned) {
     }
     waitingForKey = false;
   }
-  if (!decoder || waitingForKey) { if (connected) requestKey(); return; }
+  if (!decoder || waitingForKey) { stats.skippedWaiting++; if (connected) requestKey(); return; }
+  stats.maxDecodeQueue = Math.max(stats.maxDecodeQueue, decoder.decodeQueueSize);
   // Far behind: skip to a fresh keyframe from the phone instead of building up delay.
   if (!key && decoder.decodeQueueSize > 12) { waitingForKey = true; requestKey(); return; }
   try {
@@ -136,6 +141,7 @@ function onVideo(bytes, key, timestamp, turned) {
 }
 
 function decoded(frame) {
+  stats.decoded++;
   const turned = turnedAt.has(frame.timestamp);
   for (const t of turnedAt.keys()) { if (t <= frame.timestamp) turnedAt.delete(t); else break; }
   if (pending) pending.frame.close();
@@ -147,8 +153,20 @@ function paint() {
   paintQueued = false;
   const next = pending;
   pending = null;
-  if (next) draw(next.frame, next.turned);
+  if (!next) return;
+  const now = performance.now();
+  if (lastPaint) stats.maxPaintGap = Math.max(stats.maxPaintGap, now - lastPaint);
+  lastPaint = now;
+  stats.painted++;
+  draw(next.frame, next.turned);
 }
+
+setInterval(() => {
+  host.postMessage({ kind: "stats", decoded: stats.decoded, painted: stats.painted,
+    maxPaintGap: Math.round(stats.maxPaintGap), maxDecodeQueue: stats.maxDecodeQueue,
+    skippedWaiting: stats.skippedWaiting, keyRequests: stats.keyRequests });
+  stats = { decoded: 0, painted: 0, maxPaintGap: 0, maxDecodeQueue: 0, skippedWaiting: 0, keyRequests: 0 };
+}, 1000);
 
 function draw(frame, turned) {
   const width = turned ? frame.displayHeight : frame.displayWidth;
