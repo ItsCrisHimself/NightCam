@@ -93,6 +93,19 @@ final class ChatModel: ObservableObject {
         engine.deleteAll()
     }
 
+    func saveToPhotos(_ message: ChatMessage) {
+        Task {
+            let saved = await Media.saveToPhotos(message)
+            await MainActor.run {
+                self.problem = saved ? "Saved to Photos" : "Couldn't save. Allow Tether to add photos in Settings."
+            }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            await MainActor.run {
+                if self.problem?.hasPrefix("Saved") == true { self.problem = nil }
+            }
+        }
+    }
+
     private func apply(_ snapshot: ChatSnapshot) {
         if messages != snapshot.messages { messages = snapshot.messages }
         if connected != snapshot.connected {
@@ -144,7 +157,7 @@ struct ChatView: View {
             Text("Every message, photo, video and file is erased from this phone and from the PC. This can't be undone.")
         }
         .fullScreenCover(item: $viewing) { message in
-            MediaViewer(message: message)
+            MediaViewer(message: message, save: { chat.saveToPhotos($0) })
         }
         .sheet(item: $sharing) { file in
             ShareSheet(url: file.url)
@@ -204,6 +217,7 @@ struct ChatView: View {
                         }
                         MessageRow(message: message, progress: chat.sending[message.id],
                                    open: { viewing = $0 },
+                                   save: { chat.saveToPhotos($0) },
                                    share: { message in
                                        if let url = Storage.shareURL(for: message) { sharing = SharedFile(url: url) }
                                    })
@@ -294,6 +308,7 @@ struct MessageRow: View {
     let message: ChatMessage
     let progress: Double?
     let open: (ChatMessage) -> Void
+    let save: (ChatMessage) -> Void
     let share: (ChatMessage) -> Void
 
     var body: some View {
@@ -309,16 +324,32 @@ struct MessageRow: View {
                                 Label("Copy", systemImage: "doc.on.doc")
                             }
                         } else {
+                            if message.kind == .image || message.kind == .video {
+                                Button {
+                                    save(message)
+                                } label: {
+                                    Label("Save to Photos", systemImage: "square.and.arrow.down")
+                                }
+                            }
                             Button {
                                 share(message)
                             } label: {
-                                Label("Share or save", systemImage: "square.and.arrow.up")
+                                Label("Share", systemImage: "square.and.arrow.up")
                             }
                         }
                     }
-                HStack(spacing: 6) {
+                HStack(spacing: 10) {
                     if let progress = progress { Text("Sending \(Int(progress * 100))%") }
                     Text(message.date.formatted(date: .omitted, time: .shortened))
+                    if message.kind == .image || message.kind == .video {
+                        Button {
+                            save(message)
+                        } label: {
+                            Label("Save to Photos", systemImage: "square.and.arrow.down")
+                                .foregroundStyle(Color(white: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .font(.caption2)
                 .foregroundStyle(Color(white: 0.45))
@@ -404,6 +435,8 @@ struct Thumbnail: View {
 
 struct MediaViewer: View {
     let message: ChatMessage
+    let save: (ChatMessage) -> Void
+    @State private var saved = false
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
     @State private var player: AVPlayer?
@@ -435,11 +468,20 @@ struct MediaViewer: View {
                     .font(.body.weight(.semibold))
                 Spacer()
                 Button {
+                    save(message)
+                    saved = true
+                } label: {
+                    Label(saved ? "Saved" : "Save to Photos", systemImage: saved ? "checkmark" : "square.and.arrow.down")
+                        .font(.body.weight(.semibold))
+                }
+                .disabled(saved)
+                Button {
                     if let url = Storage.shareURL(for: message) { sharing = SharedFile(url: url) }
                 } label: {
                     Image(systemName: "square.and.arrow.up")
+                        .frame(width: 36, height: 36)
                 }
-                .accessibilityLabel("Share or save")
+                .accessibilityLabel("Share")
             }
             .foregroundStyle(.white)
             .padding(.horizontal, 20)

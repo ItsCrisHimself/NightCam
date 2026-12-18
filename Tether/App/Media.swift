@@ -1,5 +1,6 @@
 import AVFoundation
 import ImageIO
+import Photos
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -101,6 +102,25 @@ enum Media {
             throw session.error ?? Problem.unreadable
         }
         return Prepared(url: output, kind: .video, name: name)
+    }
+
+    /// Saves a photo or video into the phone's photo library. Only adding is asked for, never reading.
+    static func saveToPhotos(_ message: ChatMessage) async -> Bool {
+        guard message.kind == .image || message.kind == .video, let url = message.fileURL else { return false }
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else { return false }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                if message.kind == .video {
+                    _ = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+                } else {
+                    _ = PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: url)
+                }
+            }
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// A small picture for the chat, kept in memory only.
