@@ -2,6 +2,10 @@ name: Build NightCam
 
 on:
   push:
+    paths-ignore:
+      - 'Tether/**'
+      - 'TetherPC/**'
+      - '.github/workflows/tether.yml'
   workflow_dispatch:
 
 permissions:

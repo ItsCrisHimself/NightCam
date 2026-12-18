@@ -1,0 +1,83 @@
+name: Build Tether
+
+on:
+  push:
+    paths:
+      - 'Tether/**'
+      - '.github/workflows/tether.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # Whichever of the two Mac pools is free first publishes the IPA.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Generate Xcode project
+        working-directory: Tether
+        run: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Build for iPhone
+        working-directory: Tether
+        run: |
+          set -o pipefail
+          xcodebuild -version
+          xcodebuild -project Tether.xcodeproj -scheme Tether \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/TetherBuild" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tee "$RUNNER_TEMP/build.log"
+      - name: Report compiler errors
+        if: failure()
+        run: |
+          grep -E "error:" "$RUNNER_TEMP/build.log" 2>/dev/null | sort -u | head -20 | while IFS= read -r line; do
+            echo "::error::${line//%/%25}"
+          done || true
+      - name: Package unsigned IPA
+        run: |
+          app="$RUNNER_TEMP/TetherBuild/Build/Products/Release-iphoneos/Tether.app"
+          test -x "$app/Tether"
+          mkdir -p Payload
+          cp -R "$app" Payload/
+          zip -qry Tether.ipa Payload
+          unzip -tq Tether.ipa
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Tether-${{ matrix.runner }}
+          path: Tether.ipa
+          if-no-files-found: error
+      - name: Publish IPA release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$(sed -n "s/^ *MARKETING_VERSION: '\(.*\)'.*/\1/p" Tether/project.yml | head -1)
+          test -n "$version"
+          tag="tether-v$version"
+          published() {
+            test "$(gh release view "$tag" --json targetCommitish --jq .targetCommitish 2>/dev/null)" = "$GITHUB_SHA"
+          }
+          if published; then
+            echo "The other runner already published this build."
+            exit 0
+          fi
+          gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
+          if ! gh release create "$tag" Tether.ipa --target "$GITHUB_SHA" --latest=false \
+            --title "Tether $version" --notes "Unsigned build of $GITHUB_SHA. Install with Sideloadly."; then
+            sleep 5
+            published
+          fi

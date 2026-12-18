@@ -9,3 +9,8 @@ Payload/
 Viewer/bin/
 Viewer/obj/
 *.exe
+
+Tether/Tether.xcodeproj/
+Tether/App/Info.plist
+TetherPC/bin/
+TetherPC/obj/
